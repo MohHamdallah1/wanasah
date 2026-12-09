@@ -1275,7 +1275,9 @@ function DispatchSession() {
           !latest[id] || !routeLoadUnits[id] ||
           routeLoadUomIdentity(latest[id]) !== routeLoadUomIdentity(routeLoadUnits[id]));
         if (changed.length) {
-          // Preserve the saved draft. Its UOM signatures guard restoration.
+          // A confirmed conversion change invalidates the saved interpretation.
+          clearRouteLoadDraft(actorScope, selectedSourceWarehouseId,
+            selectedVehicleId, selectedZoneId, selectedDriverId);
           setRouteLoadTargets(previous => Object.fromEntries(Object.entries(previous).map(
             ([id, value]) => [id, changed.includes(id) ? INVALID_ROUTE_LOAD_TARGET : value],
           )));

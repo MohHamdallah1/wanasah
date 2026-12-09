@@ -308,7 +308,7 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
   it.each([
     ["ar", "تغيّر مخزون السيارة"],
     ["en", "Vehicle stock changed"],
-  ])("shows the stock conflict in %s and keeps the original command", async (language, reason) => {
+  ] as const)("shows the stock conflict in %s and keeps the original command", async (language, reason) => {
     await setAppLanguage(language);
     const launch = controller(async () => {
       throw { status: 409, code: "DISPATCH_VEHICLE_LOAD_CHANGED" };

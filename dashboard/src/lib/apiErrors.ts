@@ -257,7 +257,7 @@ export function apiErrorMessage(
   if (isClientError) {
     // Client/business errors must stay actionable and operator-facing: no
     // request/reference IDs and no raw technical codes in the visible message.
-    return serverMessage && !/^[A-Z][A-Z0-9_]*$/.test(serverMessage)
+    return serverMessage && serverMessage !== code && !/^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(serverMessage)
       ? serverMessage : fallback;
   }
   if (!code && serverMessage) {
