@@ -91,7 +91,7 @@ describe("Dispatch large-catalog containment", () => {
     );
 
     expect(source).toContain(
-      'apiErrorMessage(err, "فشل إطلاق خط السير.")',
+      'apiErrorMessage(err, t("dispatchRouteLoad.launchFailed"))',
     );
     expect(source).not.toContain(
       '"خطأ في إطلاق خط السير: " + getErrorMessage(err)',

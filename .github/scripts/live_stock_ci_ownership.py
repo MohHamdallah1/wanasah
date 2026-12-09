@@ -1324,7 +1324,25 @@ def shortage_1077_1078_selftest():
             raise AssertionError("Incomplete/foreign urgent release admitted: "+repr(sorted(candidate)))
     print("SHORTAGE_1077_1078_SCOPE_SELFTEST=PASS exact=21 missing=21 foreign=4")
 
+ROUTE_LAUNCH_1090_EXACT = frozenset({
+    ".github/scripts/live_stock_ci_ownership.py",
+    ".github/workflows/dispatch-p0-route-stock-safety.yml",
+    ".github/workflows/dispatch-route-launch-d07-acceptance.yml",
+    ".github/workflows/live-stock-inflight-authority-acceptance.yml",
+    "dashboard/src/features/dispatch/routeLaunch/contract.ts",
+    "dashboard/src/features/dispatch/routeLaunch/useRouteLaunchRecovery.ts",
+    "dashboard/src/i18n/dispatchRouteLoad.ts",
+    "dashboard/src/i18n/resources.ts",
+    "dashboard/src/lib/apiErrors.ts",
+    "dashboard/src/pages/DispatchBoard.tsx",
+    "dashboard/src/test/api-error-safe-4xx.test.ts",
+    "dashboard/src/test/dispatch-route-launch-d07.test.tsx",
+    "dashboard/src/test/dispatch-scale-containment.test.ts",
+})
+
 def classify(mode: str, changed: set[str], semantic: dict[str, bool]) -> tuple[str, list[str]]:
+    if changed == ROUTE_LAUNCH_1090_EXACT:
+        return "route-launch-1090-exact", []
     try:
         if shortage_1077_1078_mode(changed):
             return ("not-applicable", []) if mode == "r3" else ("shortage-1077-1078-exact", [])

@@ -21,6 +21,7 @@ describe("API error safe deterministic 4xx messaging", () => {
     const error = Object.assign(new Error("HTTP 409"), {
       status: 409,
       code: "UNKNOWN_BUSINESS_CONFLICT",
+      serverMessage: "UNKNOWN_BUSINESS_CONFLICT",
       requestId: "trace-409-fallback",
     });
 

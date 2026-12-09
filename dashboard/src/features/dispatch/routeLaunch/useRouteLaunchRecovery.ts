@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { apiErrorStatus } from "@/lib/apiErrors";
+import { apiErrorMessage, apiErrorStatus } from "@/lib/apiErrors";
 import { isDashboardSessionCurrent, type DashboardSession } from "@/lib/authStorage";
 import {
   completeDurableOperation, getOrCreateDurableCommand, hashPayload,
@@ -12,6 +12,12 @@ import {
   routeLaunchReadback, routeLaunchScopeKey, routeLaunchText,
   type RouteLaunchActor, type RouteLaunchIntent, type RouteLaunchOutcome,
 } from "./contract";
+
+export function routeLaunchOutcomeMessage(language: string, outcome: RouteLaunchOutcome) {
+  const fallback = routeLaunchText(language, outcome.kind);
+  return (outcome.kind === "conflict" || outcome.kind === "unknown") && outcome.error
+    ? apiErrorMessage(outcome.error, fallback) : fallback;
+}
 
 type AuthFetch = (path: string, opts?: RequestInit) => Promise<unknown>;
 type Stored = DurableCommand<RouteLaunchIntent>;
@@ -116,10 +122,15 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
     } catch (error) {
       if (!live(token)) return { kind: "stale" };
       if (denied(error)) { revoked = true; return { kind: "blocked" }; }
-      if (apiErrorStatus(error) === 409) return { kind: "conflict", requestId: command.requestId };
+      if (apiErrorStatus(error) === 409) return { kind: "conflict", requestId: command.requestId, error };
       // This POST may already have COMMITTED. GET the ORIGINAL UUID only;
       // never fetch active_routes as counterfeit proof or create a new UUID.
-      return readback(command, token);
+      const recovered = await readback(command, token);
+      const status = apiErrorStatus(error);
+      if (recovered.kind === "unknown" && status && status >= 400 && status < 500 && status !== 408) {
+        return { ...recovered, error };
+      }
+      return recovered;
     }
   };
 
@@ -303,7 +314,7 @@ export function useRouteLaunchRecovery({
       return done;
     },
     result: authorized && key ? result : ({ kind: "blocked" } as RouteLaunchOutcome),
-    message: routeLaunchText(language, authorized && key ? result.kind : "blocked"),
+    message: routeLaunchOutcomeMessage(language, authorized && key ? result : { kind: "blocked" }),
     busy: busy || restoring,
     restoring,
     hasUnresolved: result.kind === "unknown" || result.kind === "conflict" || result.kind === "committed",
