@@ -20,7 +20,7 @@ import {
   type RouteLaunchActor, type RouteLaunchIntent,
 } from "@/features/dispatch/routeLaunch/contract";
 import {
-  createRouteLaunchRecovery, useRouteLaunchRecovery,
+  createRouteLaunchRecovery, routeLaunchOutcomeMessage, useRouteLaunchRecovery,
 } from "@/features/dispatch/routeLaunch/useRouteLaunchRecovery";
 
 const actor: RouteLaunchActor = {
@@ -306,6 +306,20 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
     next_cursor: null, has_more: false };
 
   it.each([
+    ["ar", "تغيّر مخزون السيارة"],
+    ["en", "Vehicle stock changed"],
+  ])("shows the stock conflict in %s and keeps the original command", async (language, reason) => {
+    await setAppLanguage(language);
+    const launch = controller(async () => {
+      throw { status: 409, code: "DISPATCH_VEHICLE_LOAD_CHANGED" };
+    });
+    const result = await launch.launch(draft());
+    expect(result.kind).toBe("conflict");
+    expect(routeLaunchOutcomeMessage(language, result)).toContain(reason);
+    expect((await record())?.payload).toEqual(draft());
+  });
+
+  it.each([
     ["ar", "التحقق من الإطلاق"],
     ["en", "Retry original request"],
   ] as const)("%s: physical launch loses 201, visible original UUID verifies after reentry with one POST", async (language, verifyLabel) => {
@@ -350,9 +364,11 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
         initialDebt: "0", maxDebtLimit: "0",
       }];
       if (path === "/dispatch/active_routes" || path === "/dispatch/shortages") return [];
-      if (path.startsWith("/dispatch/inventory/")) return custody;
+      if (path.startsWith("/dispatch/inventory/")) return language === "ar" ? [] : [
+        { ...custody[0], product_id: "45", product_name: "Existing product" },
+      ];
       if (path.startsWith("/dispatch/products?")) return page;
-      if (path.startsWith("/dispatch/route-load/uom?")) return { "44": unit };
+      if (path.startsWith("/dispatch/route-load/uom?")) return { "44": unit, "45": unit };
       if (path.startsWith("/warehouse/status")) return {
         status: "ACTIVE", stocktake_session_id: null,
         stocktake_reference: null, stocktake_status: null,
@@ -389,7 +405,7 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
     const display = await screen.findByRole("textbox", { name: /Chips.*PACK/ });
     const target = await screen.findByRole("textbox", { name: /Chips.*EACH/ });
     await waitFor(() => expect(target).not.toBeDisabled());
-    // Canonical target = 0 PACK + 5 BASE, never 3 existing PACK + 5 BASE.
+    // Add a new SKU to an empty vehicle (AR) or alongside existing stock (EN).
     fireEvent.change(display, { target: { value: "" } });
     fireEvent.change(target, { target: { value: "5" } });
     const launch = screen.getByRole("button", { name: language === "ar" ? "اعتماد وإطلاق خط السير" : "Confirm and launch route" });
@@ -402,7 +418,8 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
     expect(posts[0].request_id).toMatch(/^[0-9a-f-]{36}$/i);
     expect(posts[0]).toMatchObject({
       zone_id: 7, driver_id: 9, vehicle_id: 31, source_location_id: 20,
-      inventory_base: { "44": "5" }, expected_inventory_base: { "44": "25" },
+      inventory_base: language === "ar" ? { "44": "5" } : { "44": "5", "45": "25" },
+      expected_inventory_base: language === "ar" ? { "44": "0" } : { "44": "0", "45": "25" },
     });
     const pointer = readRouteLaunchPendingOwner("1:3:13");
     expect(pointer).toMatchObject({ requestId: posts[0].request_id, warehouseId: 20, vehicleId: 31 });

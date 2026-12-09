@@ -33,7 +33,7 @@ export type RouteLaunchReceipt = {
   message: string;
 };
 export type RouteLaunchOutcome =
-  | { kind: "idle" | "unknown" | "blocked" | "conflict" | "busy" | "stale"; requestId?: string }
+  | { kind: "idle" | "unknown" | "blocked" | "conflict" | "busy" | "stale"; requestId?: string; error?: unknown }
   | { kind: "committed"; requestId: string; receipt: RouteLaunchReceipt; intent: RouteLaunchIntent };
 
 export type RouteLaunchLanguage = "ar" | "en";

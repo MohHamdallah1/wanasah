@@ -28,7 +28,7 @@ import { useShortageCommandCommit } from "@/features/dispatch/shortageCommand/us
 import { useUrgentPromotion } from "@/features/dispatch/shortageUrgent/useUrgentPromotion";
 import { eligibleUrgentDrivers } from "@/features/dispatch/shortageUrgent/contract";
 import { groupText } from "@/features/dispatch/shortageGroup/contract";
-import { useRouteLaunchRecovery } from "@/features/dispatch/routeLaunch/useRouteLaunchRecovery";
+import { routeLaunchOutcomeMessage, useRouteLaunchRecovery } from "@/features/dispatch/routeLaunch/useRouteLaunchRecovery";
 import { useCommercialPreflight } from "@/features/dispatch/commercialPreflight/useCommercialPreflight";
 import { CommercialPreflightPanel } from "@/features/dispatch/commercialPreflight/CommercialPreflightPanel";
 import { PREFLIGHT_AREAS, preflightCopy, preflightReason } from "@/features/dispatch/commercialPreflight/contract";
@@ -1180,9 +1180,7 @@ function DispatchSession() {
   const handleDispatchRoute = async () => {
     const admitted = captureUiRead();
     if (!launchResourcesReady) {
-      toast.error(i18n.language.startsWith("ar")
-        ? "المورد المحدد غير متاح؛ راجع السبب عند القائمة واختر موردًا مصرحًا"
-        : "A selected resource is unavailable. Review its status and choose an authorized option.");
+      toast.error(t("dispatchRouteLoad.unavailable"));
       return;
     }
     if (routeLaunch.busy || routeLaunch.hasUnresolved) {
@@ -1199,30 +1197,30 @@ function DispatchSession() {
       !selectedVehicleId ||
       !selectedSourceWarehouseId
     ) {
-      return toast.error("⚠️ يرجى تحديد المنطقة والمندوب والسيارة ومستودع المصدر");
+      return toast.error(t("dispatchRouteLoad.selectResources"));
     }
     if (sourceWarehouseAudit.state.kind === "unverified") {
-      return toast.error("تعذر التحقق من حالة مستودع المصدر. راجع الاتصال والصلاحيات ثم أعد التحقق.");
+      return toast.error(t("dispatchRouteLoad.warehouseUnverified"));
     }
     if (isWarehouseStatusLoading) {
-      return toast.info("جاري التحقق من حالة مستودع المصدر...");
+      return toast.info(t("dispatchRouteLoad.warehouseChecking"));
     }
     if (isWarehouseLocked) {
-      return toast.error("🔒 مستودع المصدر تحت الجرد حالياً ولا يمكن إطلاق حمولة منه.");
+      return toast.error(t("dispatchRouteLoad.warehouseLocked"));
     }
     if (!isWarehouseOpen) {
-      return toast.error("لم يتم التحقق من حالة مستودع المصدر؛ لا يمكن إطلاق خط السير.");
+      return toast.error(t("dispatchRouteLoad.warehouseUnverified"));
     }
     if (!vehicleCustodyReady) {
-      return toast.info("جاري تحميل مخزون السيارة. حاول بعد اكتمال القراءة.");
+      return toast.info(t("dispatchRouteLoad.custodyRequired"));
     }
 
     const targetShops = shops.filter(s => s.zoneId === selectedZoneId && !s.archived);
     if (targetShops.length === 0) {
-      return toast.error("⚠️ المنطقة المختارة لا تحتوي على محلات نشطة.");
+      return toast.error(t("dispatchRouteLoad.noShops"));
     }
     if (Object.values(routeLoadTargets).every((q) => q === "0") &&
-        Object.values(routeLoadCurrent).every((q) => q === "0")) return toast.error("⚠️ لا يمكن إطلاق خط السير بحمولة صفر");
+        Object.values(routeLoadCurrent).every((q) => q === "0")) return toast.error(t("dispatchRouteLoad.emptyLoad"));
 
     let inventoryBase: Record<string, Quantity>;
     try {
@@ -1277,8 +1275,7 @@ function DispatchSession() {
           !latest[id] || !routeLoadUnits[id] ||
           routeLoadUomIdentity(latest[id]) !== routeLoadUomIdentity(routeLoadUnits[id]));
         if (changed.length) {
-          clearRouteLoadDraft(actorScope, selectedSourceWarehouseId,
-            selectedVehicleId, selectedZoneId, selectedDriverId);
+          // Preserve the saved draft. Its UOM signatures guard restoration.
           setRouteLoadTargets(previous => Object.fromEntries(Object.entries(previous).map(
             ([id, value]) => [id, changed.includes(id) ? INVALID_ROUTE_LOAD_TARGET : value],
           )));
@@ -1293,7 +1290,12 @@ function DispatchSession() {
       }
       return;
     }
-    if (!admitted() || !stillSelected()) return;
+    if (!admitted() || !stillSelected() ||
+        completedVehicleLoadRef.current !== vehicleLoadSelectionContext) return;
+    // The complete vehicle read lists positive balances only. Keep every
+    // observed balance, including products being unloaded from the vehicle.
+    const expectedInventoryBase = { ...routeLoadCurrent };
+    for (const id of Object.keys(inventoryBase)) expectedInventoryBase[id] ??= "0";
     try {
       const intent = routeLaunchIntent({
         zone_id: selectedZoneId,
@@ -1301,13 +1303,13 @@ function DispatchSession() {
         vehicle_id: selectedVehicleId,
         source_location_id: selectedSourceWarehouseId,
         inventory_base: inventoryBase,
-        expected_inventory_base: routeLoadCurrent,
+        expected_inventory_base: expectedInventoryBase,
       });
       const outcome = await routeLaunch.launch(intent);
       if (!admitted()) return;
       if (outcome.kind === "unknown" || outcome.kind === "conflict" ||
           outcome.kind === "blocked" || outcome.kind === "busy") {
-        toast.info(routeLaunchText(i18n.language, outcome.kind));
+        toast.info(routeLaunchOutcomeMessage(i18n.language, outcome));
         // A real 409/422 after the advisory can indicate a publication or
         // physical change; refresh the displayed authoritative reason only.
         // D07 original UUID and immutable retry body remain untouched.
@@ -1316,7 +1318,7 @@ function DispatchSession() {
       // Only the verified original receipt effect may show success, clear
       // D10 drafts or alter route rows. UNKNOWN never fabricates a success.
     } catch (err: unknown) {
-      if (admitted()) toast.error(apiErrorMessage(err, "فشل إطلاق خط السير."));
+      if (admitted()) toast.error(apiErrorMessage(err, t("dispatchRouteLoad.launchFailed")));
     }
   };
 
@@ -1326,7 +1328,7 @@ function DispatchSession() {
     if (!admitted()) return;
     if (outcome.kind === "unknown" || outcome.kind === "blocked" ||
         outcome.kind === "busy" || outcome.kind === "conflict") {
-      toast.info(routeLaunchText(i18n.language, outcome.kind));
+      toast.info(routeLaunchOutcomeMessage(i18n.language, outcome));
     }
   };
 
