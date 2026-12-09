@@ -97,13 +97,12 @@ export function useLaunchResourceAvailability({
       });
     return () => controller.abort();
   }, [fetch, actorScope, admitted, driverId, vehicleId, routeEvidence, refreshKey]);
-  const sameSignedRead = Boolean(actorScope && snapshot && !error &&
-    snapshot.actor === actorScope && snapshot.driver === driverId &&
-    snapshot.vehicle === vehicleId && snapshot.route === routeEvidence);
-  const fresh = Boolean(admitted && sameSignedRead &&
-    snapshot?.epoch === admissionEpoch.current &&
-    snapshot?.refreshKey === refreshKey);
-  // data is presentation-only until fresh; selectionBlocked(...), launch,
-  // inventory and FIELD execution retain the original fail-closed proof.
-  return { data: sameSignedRead ? snapshot?.data ?? null : null, fresh, error };
+  const presentation = snapshot && !error && snapshot.actor === actorScope ? snapshot.data : null;
+  const sameSelection = snapshot && presentation &&
+    snapshot.driver === driverId && snapshot.vehicle === vehicleId;
+  const fresh = Boolean(admitted && sameSelection &&
+    snapshot.route === routeEvidence && snapshot.epoch === admissionEpoch.current &&
+    snapshot.refreshKey === refreshKey);
+  // A route refresh can invalidate eligibility without invalidating names.
+  return { data: sameSelection ? snapshot.data : null, presentation, fresh, error };
 }

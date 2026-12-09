@@ -16,7 +16,7 @@ export type DispatchReadResult = {
  * The existing backend/RLS still authorizes each Bearer HTTP request.
  */
 export async function loadDispatchRead({
-  fetch, grants, signal, isCurrent, onData, onError, tab, onPart, onReady,
+  fetch, grants, signal, isCurrent, onData, onError, tab, onPart, onReady, warmLaunch,
 }: {
   fetch: AuthRead;
   grants: DispatchPrivileges;
@@ -29,6 +29,8 @@ export async function loadDispatchRead({
   tab?: TabId;
   onPart?: (kind: keyof DispatchReadResult, value: unknown) => void;
   onReady?: () => void;
+  /** Prepare Launch's Shops read after Routes and Init are admitted. */
+  warmLaunch?: { onError: (reason: unknown) => void };
 }): Promise<void> {
   const options: RequestInit = { signal, cache: "no-store" };
   if (!grants.routes && !grants.shortages) return;
@@ -47,22 +49,28 @@ export async function loadDispatchRead({
       ? ["shortages"] : tab === "routes" ? ["routes"]
         : tab === "launch" ? ["init"] : ["init", "shops"];
     let failed = false;
-    const requests = new Map(wanted.map(([kind, url]) =>
-      [kind, fetch(url, options).then(value => {
+    const read = (kind: keyof DispatchReadResult, url: string, report = onError) =>
+      fetch(url, options).then(value => {
         if (!failed && isCurrent()) onPart?.(kind, value);
       }).catch(reason => {
         if (!failed && isCurrent()) {
-          failed = true;
-          onError(reason); // late 401/403 revokes even after primary paint
+          if (report === onError) failed = true;
+          report(reason);
         }
         throw reason;
-      })] as const));
+      });
+    const requests = new Map(wanted.map(([kind, url]) => [kind, read(kind, url)] as const));
     // Do not await unrelated Shops to paint active Routes, and do not block
     // Launch on Shops or Routes. Remaining requests still enforce errors.
     void Promise.all(primary.map(kind => requests.get(kind) ?? Promise.resolve()))
       .then(() => { if (!failed && isCurrent()) onReady?.(); })
       .catch(() => undefined);
-    await Promise.allSettled([...requests.values()]);
+    const warmShops = warmLaunch && grants.routes && tab === "routes"
+      ? Promise.all([requests.get("routes"), requests.get("init")]).then(() => {
+          if (!failed && isCurrent()) return read("shops", "/dispatch/shops", warmLaunch.onError);
+        })
+      : undefined;
+    await Promise.allSettled([...requests.values(), warmShops]);
     return;
   }
 

@@ -5,14 +5,15 @@ import type { LaunchOption } from "./launchResourceRead";
 import { resourceReason } from "./launchResourceReasons";
 
 export function LaunchResourceSelect({
-  label, options, value, onChange, disabled, placeholder, kind, onBlockedVehicleReview,
+  label, options, value, onChange, disabled, placeholder, pending = false, kind, onBlockedVehicleReview,
 }: {
   label: string; options: readonly LaunchOption[]; value: string;
   onChange: (next: string) => void; disabled: boolean; placeholder: string;
+  pending?: boolean;
   kind: "zones" | "drivers" | "vehicles" | "warehouses";
   onBlockedVehicleReview?: (vehicle: LaunchOption) => void;
 }) {
-  const { i18n } = useTranslation();
+  const { i18n, t } = useTranslation();
   const ar = (i18n.resolvedLanguage || i18n.language).startsWith("ar");
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -48,11 +49,11 @@ export function LaunchResourceSelect({
       onMouseEnter={() => setSelectedHint(true)} onMouseLeave={() => setSelectedHint(false)}
       onFocus={() => setSelectedHint(true)} onBlur={() => setSelectedHint(false)}>
       <button type="button" disabled={disabled}
-        aria-haspopup="listbox" aria-expanded={open}
+        aria-haspopup="listbox" aria-expanded={open} aria-busy={pending}
         aria-describedby={selectedReason ? `${hintId}-selected-note` : undefined}
         onClick={() => { setHintedId(null); setOpen(v => !v); }}
         className="flex min-h-10 w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 disabled:cursor-not-allowed">
-        <span className="min-w-0 truncate">{selected?.label || placeholder}</span>
+        <span className="min-w-0 truncate">{selected?.label || (pending ? t("dispatchRouteLoad.checkingResources") : placeholder)}</span>
         {selectedReason && <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0 text-amber-700" />}
         <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0"/>
       </button>
