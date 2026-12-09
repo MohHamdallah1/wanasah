@@ -1340,7 +1340,22 @@ ROUTE_LAUNCH_1090_EXACT = frozenset({
     "dashboard/src/test/dispatch-scale-containment.test.ts",
 })
 
+LAUNCH_UX_STABILITY_EXACT = frozenset({
+    ".github/scripts/live_stock_ci_ownership.py",
+    ".github/workflows/dispatch-p0-route-stock-safety.yml",
+    ".github/workflows/dispatch-route-launch-d07-acceptance.yml",
+    ".github/workflows/live-stock-inflight-authority-acceptance.yml",
+    "dashboard/src/features/dispatch/launchResources/LaunchResourceSelect.tsx",
+    "dashboard/src/features/dispatch/launchResources/launchResourceRead.ts",
+    "dashboard/src/features/dispatch/loadDispatchRead.ts",
+    "dashboard/src/i18n/dispatchRouteLoad.ts",
+    "dashboard/src/pages/DispatchBoard.tsx",
+    "dashboard/src/test/dispatch-m05-launch-availability.test.tsx",
+})
+
 def classify(mode: str, changed: set[str], semantic: dict[str, bool]) -> tuple[str, list[str]]:
+    if changed == LAUNCH_UX_STABILITY_EXACT:
+        return "launch-ux-stability-exact", []
     if changed == ROUTE_LAUNCH_1090_EXACT:
         return "route-launch-1090-exact", []
     try:

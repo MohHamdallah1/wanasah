@@ -199,6 +199,10 @@ function DispatchSession() {
     initialDispatchFocusRef.current,
   );
   const [activeTab, setActiveTab] = useState<TabId>("routes");
+  const launchTabVisit = useRef({ tab: activeTab, revision: 0 });
+  if (launchTabVisit.current.tab !== activeTab) {
+    launchTabVisit.current = { tab: activeTab, revision: launchTabVisit.current.revision + 1 };
+  }
   const [confirmDialog, setConfirmDialog] = useState<{ isOpen: boolean, title: string, message: string, onConfirm: () => void }>({ isOpen: false, title: "", message: "", onConfirm: () => { } });
   const [unsavedTabPrompt, setUnsavedTabPrompt] = useState<TabId | null>(null);
 
@@ -232,6 +236,7 @@ function DispatchSession() {
   const reentryPendingRef = useRef(false);
   const [reentryReadPending, setReentryReadPending] = useState(false);
   const wasOnDispatchRouteRef = useRef(onDispatchRoute);
+  const returningToDispatch = onDispatchRoute && !wasOnDispatchRouteRef.current;
   // Match Inventory's admission rule: a first verified same-actor read may
   // remain visible during an ordinary background refresh. A new login, role
   // revocation or failed capability read still invalidates that disclosure.
@@ -260,6 +265,8 @@ function DispatchSession() {
   const [readParts, setReadParts] = useState({
     init: false, shops: false, routes: false, shortages: false,
   });
+  const launchReadRef = useRef<{ isCurrent: () => boolean } | null>(null);
+  const [launchShopsReady, setLaunchShopsReady] = useState(false);
   const shortageDraftHydratedRef = useRef<string | null>(null);
   const dispatchFenceRef = useRef(createDispatchReadFence());
   const dispatchDeniedRef = useRef(false);
@@ -308,15 +315,23 @@ function DispatchSession() {
   const [lifecycleDriverId, setLifecycleDriverId] = useState("");
   const [lifecycleVehicleId, setLifecycleVehicleId] = useState("");
   const sourceAccess = useInventoryAccess(selectedSourceWarehouseId ? Number(selectedSourceWarehouseId) : null);
+  const routeAvailabilityKey = useMemo(() => JSON.stringify(pendingRoutes.map(route =>
+    JSON.stringify([route.id, route.status, route.zoneId, route.driverId, route.vehicleId,
+      route.sessionEnded, route.assignmentContextRevision, route.currentPeriodId,
+      route.currentDriverId, route.currentVehicleId, route.currentPeriodState,
+      route.currentWorkSessionId])).sort()), [pendingRoutes]);
+  const prepareLaunch = activeTab === "launch" ||
+    (activeTab !== "routes" || readParts.routes) &&
+    Boolean(selectedZoneId && selectedDriverId && selectedVehicleId && selectedSourceWarehouseId);
   const launchAvailability = useLaunchResourceAvailability({
     fetch: authenticatedFetch,
     actorScope,
-    admitted: Boolean(onDispatchRoute && activeTab === "launch" &&
+    admitted: Boolean(onDispatchRoute && !returningToDispatch && prepareLaunch &&
       accessState === "ready" && dispatchReadState === "ready" &&
       readParts.init && grants.launch && !reentryPending &&
       !inventoryAccess.isFetching && !sourceAccess.isFetching),
     driverId: selectedDriverId, vehicleId: selectedVehicleId,
-    routeEvidence: pendingRoutes,
+    routeEvidence: routeAvailabilityKey,
     refreshKey: custodyAvailabilityRevision,
   });
   const launchResourcesReady = launchAvailability.fresh && !selectionBlocked(
@@ -544,7 +559,7 @@ function DispatchSession() {
       vehicleId: selectedVehicleId,
       warehouseId: selectedSourceWarehouseId,
     },
-    authorized: Boolean(onDispatchRoute && !reentryPending && activeTab === "launch" &&
+    authorized: Boolean(onDispatchRoute && !returningToDispatch && !reentryPending && prepareLaunch &&
       accessState === "ready" && dispatchReadState === "ready" &&
       !inventoryAccess.isFetching && !sourceAccess.isFetching &&
       grants.launch && selectedSourceWarehouseId && launchResourcesReady &&
@@ -646,6 +661,8 @@ function DispatchSession() {
     savedShopsRef.current = [];
     setSelectedShopIds([]); setIsEditMode(false); setHasUnsavedChanges(false);
     hydratedScopeRef.current = null;
+    launchReadRef.current = null;
+    setLaunchShopsReady(false);
     shortageDraftHydratedRef.current = null;
     setReadParts({ init: false, shops: false, routes: false, shortages: false });
     asyncEpochRef.current.revoke();
@@ -682,8 +699,9 @@ function DispatchSession() {
     // First signed actor admission must load the actor's actual saved tab,
     // not the temporary default Routes tab. Otherwise a saved Launch/Zones
     // workspace could never receive its own Shops read until clicked again.
-    const preferred = actorScope && hydratedScopeRef.current !== actorScope
-      ? readDispatchPreferences(actorScope).activeTab : choicesRef.current.activeTab;
+    const saved = actorScope && hydratedScopeRef.current !== actorScope
+      ? readDispatchPreferences(actorScope) : choicesRef.current;
+    const preferred = saved.activeTab;
     const desired = requestedTab === "routes" || requestedTab === "launch" || requestedTab === "zones"
       ? requestedTab : preferred;
     const tab: TabId = desired === "launch" && !grants.launch ? "routes"
@@ -704,8 +722,28 @@ function DispatchSession() {
     // current. A slow Shops GET can neither delay Routes nor restore old rows.
     let freshInit: DispatchInitPayload | null = null;
     let freshShops: Shop[] | null = null;
+    const warmLaunch = tab === "routes" && grants.launch &&
+      Boolean(saved.launchZone && saved.driver && saved.vehicle && saved.sourceWarehouse);
+    launchReadRef.current = grants.launch && (tab !== "routes" || warmLaunch) ? admission : null;
+    setLaunchShopsReady(false);
+    const onReadError = (error: unknown) => {
+      if (!admission.isCurrent()) return;
+      const status = (error as { status?: number } | null)?.status;
+      dispatchDeniedRef.current = true;
+      dispatchFenceRef.current.revoke();
+      clearDispatchPrivateState();
+      setReentryReadPending(false);
+      setDispatchReadState(status === 401 || status === 403 ? "denied" : "error");
+    };
     void loadDispatchRead({
       fetch: authenticatedFetch, grants, tab,
+      warmLaunch: warmLaunch ? { onError: error => {
+        launchReadRef.current = null;
+        const status = (error as { status?: number } | null)?.status;
+        if (status === 401 || status === 403 || choicesRef.current.activeTab === "launch") {
+          onReadError(error);
+        }
+      } } : undefined,
       signal: admission.signal, isCurrent: admission.isCurrent,
       onData: () => {}, // older atomic callers retain their contract
       onPart: (kind, raw) => {
@@ -730,12 +768,15 @@ function DispatchSession() {
             setActiveTab(valid.activeTab === "launch" && !grants.launch ? "routes" : valid.activeTab);
             hydratedScopeRef.current = actorScope;
           }
-          setSelectedZoneIdForZones(valid.zoneForShops);
-          setSelectedZoneId(valid.launchZone); setSelectedDriverId(valid.driver);
-          setSelectedVehicleId(valid.vehicle); setSelectedSourceWarehouseId(valid.sourceWarehouse);
+          setSelectedZoneIdForZones(current => hydrate || current === prefs.zoneForShops ? valid.zoneForShops : current);
+          setSelectedZoneId(current => hydrate || current === prefs.launchZone ? valid.launchZone : current);
+          setSelectedDriverId(current => hydrate || current === prefs.driver ? valid.driver : current);
+          setSelectedVehicleId(current => hydrate || current === prefs.vehicle ? valid.vehicle : current);
+          setSelectedSourceWarehouseId(current => hydrate || current === prefs.sourceWarehouse ? valid.sourceWarehouse : current);
         } else if (kind === "shops") {
           freshShops = grants.routes ? normalizeShops(raw) : [];
           setShops(freshShops);
+          setLaunchShopsReady(true);
           if (tab === "launch" && freshInit !== null) setReentryReadPending(false);
         } else if (kind === "routes") {
           setPendingRoutes(grants.routes && Array.isArray(raw) ? raw : []);
@@ -766,15 +807,7 @@ function DispatchSession() {
         // In Launch the shops response is a separate mandatory POST gate.
         if (tab !== "launch" || freshShops !== null) setReentryReadPending(false);
       },
-      onError: error => {
-        if (!admission.isCurrent()) return;
-        const status = (error as { status?: number } | null)?.status;
-        dispatchDeniedRef.current = true;
-        dispatchFenceRef.current.revoke();
-        clearDispatchPrivateState();
-        setReentryReadPending(false);
-        setDispatchReadState(status === 401 || status === 403 ? "denied" : "error");
-      },
+      onError: onReadError,
     });
     return admission;
   }, [authenticatedFetch, accessState, grants, clearDispatchPrivateState, actorScope]);
@@ -1162,6 +1195,14 @@ function DispatchSession() {
     }
   };
 
+  const openDispatchTab = useCallback((tab: TabId) => {
+    choicesRef.current.activeTab = tab;
+    setActiveTab(tab);
+    // Zones still establish their own current Shop/finance read boundary.
+    // Launch can join a signed read which already covers both Init and Shops.
+    if (tab !== "launch" || !launchReadRef.current?.isCurrent()) fetchInitialData(tab);
+  }, [fetchInitialData]);
+
   // Helper: handle tab switch with dirty-state guard
   const handleTabChange = useCallback((tabId: TabId) => {
     if (tabId === activeTab) return;
@@ -1169,17 +1210,16 @@ function DispatchSession() {
       setUnsavedTabPrompt(tabId); // تفعيل النافذة الذكية بدل العادية
       return;
     }
-    setActiveTab(tabId);
-    // D14: entering the Shop/Zone tab is a new authorization read boundary.
-    // Never show receivables cached before an independent finance grant/revoke.
-    // Independently refresh only the destination's real prerequisites.
-    // Routes are not held behind /shops and Launch requires /init, not Shops.
-    fetchInitialData(tabId);
-  }, [activeTab, hasUnsavedChanges, needsReconciliation, fetchInitialData]);
+    openDispatchTab(tabId);
+  }, [activeTab, hasUnsavedChanges, needsReconciliation, openDispatchTab]);
 
   const handleDispatchRoute = async () => {
     const admitted = captureUiRead();
-    if (!launchResourcesReady) {
+    const visit = launchTabVisit.current;
+    const inLaunchTab = () => choicesRef.current.activeTab === "launch" &&
+      launchTabVisit.current === visit;
+    if (!inLaunchTab()) return;
+    if (!launchResourcesReady || !launchShopsReady) {
       toast.error(t("dispatchRouteLoad.unavailable"));
       return;
     }
@@ -1237,7 +1277,7 @@ function DispatchSession() {
     // If a publication, permission or audit lock changed after the displayed
     // preview, abort before persisting/generating ANY launch UUID.
     const livePreflight = await commercialPreflight.verifyBeforeLaunch();
-    if (!admitted()) return;
+    if (!admitted() || !inLaunchTab()) return;
     if (!livePreflight?.ready) {
       const firstFailure = livePreflight
         ? PREFLIGHT_AREAS.find(area => !livePreflight.checks[area].ready)
@@ -1254,7 +1294,7 @@ function DispatchSession() {
     const launchSelection = [
       selectedSourceWarehouseId, selectedVehicleId, selectedZoneId, selectedDriverId,
     ].join(":");
-    const stillSelected = () => launchSelection === [
+    const stillSelected = () => inLaunchTab() && launchSelection === [
       choicesRef.current.sourceWarehouse, choicesRef.current.vehicle,
       choicesRef.current.launchZone, choicesRef.current.driver,
     ].join(":");
@@ -1929,11 +1969,22 @@ function DispatchSession() {
   const tabReady = dispatchAdmitted && tabAllowed(activeTab) && tabDataReady;
   // Same-actor cached READ remains visible while genuine access renews.
   // Interactions, however, stay inert until current capability answers return.
-  const commandsAdmitted = onDispatchRoute && tabReady &&
+  const commandsAdmitted = onDispatchRoute && !returningToDispatch && tabReady &&
     !reentryPending && !reentryReadPending &&
     !inventoryAccess.isFetching && !sourceAccess.isFetching;
   // UI permission is not authority: C02 independently requires vehicle.manage,
   // exact tenant/location and current signed stock revision on every command.
+  const launchOptions = tabReady && !sourceAccess.isError && commercialPreflight.status !== "denied"
+    ? launchAvailability.presentation : null;
+  const launchOptionsPending = !launchAvailability.error &&
+    display !== "denied" && display !== "error" && !sourceAccess.isError &&
+    commercialPreflight.status !== "denied";
+  const checkingLaunch = !launchAvailability.error && !sourceAccess.isError &&
+    commercialPreflight.status !== "denied" && Boolean(
+      (!launchOptions && launchOptionsPending) || selectedZoneId && selectedDriverId && selectedVehicleId &&
+      selectedSourceWarehouseId && (!commandsAdmitted || !launchAvailability.fresh ||
+        !launchShopsReady || commercialPreflight.status === "loading" || routeLaunch.restoring)
+    );
   const custodyRecoveryAuthorized = Boolean(commandsAdmitted && grants.launch &&
     actorScope && (isCompanyOwner || discoveryAccess?.permissions.includes("vehicle.manage")) &&
     isDashboardSessionCurrent(session!));
@@ -2341,20 +2392,23 @@ function DispatchSession() {
                 
                 <LaunchResourceSelect kind="zones"
                   label={i18n.language.startsWith("ar") ? "المنطقة" : "Zone"}
-                  options={tabReady ? launchAvailability.data?.zones ?? [] : []}
+                  options={launchOptions?.zones ?? []}
+                  pending={launchOptionsPending && (!launchOptions || Boolean(selectedZoneId)) && !launchAvailability.fresh}
                   value={tabReady ? selectedZoneId : ""} onChange={setSelectedZoneId}
                   disabled={!commandsAdmitted || !launchAvailability.fresh}
                   placeholder={i18n.language.startsWith("ar") ? "اختر المنطقة" : "Select zone"} />
                 <LaunchResourceSelect kind="drivers"
                   label={i18n.language.startsWith("ar") ? "المندوب" : "Representative"}
-                  options={tabReady ? launchAvailability.data?.drivers ?? [] : []}
+                  options={launchOptions?.drivers ?? []}
+                  pending={launchOptionsPending && (!launchOptions || Boolean(selectedDriverId)) && !launchAvailability.fresh}
                   value={tabReady ? selectedDriverId : ""}
                   onChange={next => { setCustodyRecoveryVehicle(null); setSelectedDriverId(next); }}
                   disabled={!commandsAdmitted || !launchAvailability.fresh}
                   placeholder={i18n.language.startsWith("ar") ? "اختر المندوب" : "Select representative"} />
                 <LaunchResourceSelect kind="vehicles"
                   label={i18n.language.startsWith("ar") ? "السيارة" : "Vehicle"}
-                  options={tabReady ? launchAvailability.data?.vehicles ?? [] : []}
+                  options={launchOptions?.vehicles ?? []}
+                  pending={launchOptionsPending && (!launchOptions || Boolean(selectedVehicleId)) && !launchAvailability.fresh}
                   value={tabReady ? selectedVehicleId : ""}
                   onChange={next => { setCustodyRecoveryVehicle(null); setSelectedVehicleId(next); }}
                   onBlockedVehicleReview={custodyRecoveryAuthorized ? vehicle => {
@@ -2366,7 +2420,8 @@ function DispatchSession() {
                   placeholder={i18n.language.startsWith("ar") ? "اختر السيارة" : "Select vehicle"} />
                 <LaunchResourceSelect kind="warehouses"
                   label={i18n.language.startsWith("ar") ? "مستودع المصدر" : "Source warehouse"}
-                  options={tabReady ? launchAvailability.data?.warehouses ?? [] : []}
+                  options={launchOptions?.warehouses ?? []}
+                  pending={launchOptionsPending && (!launchOptions || Boolean(selectedSourceWarehouseId)) && !launchAvailability.fresh}
                   value={tabReady ? selectedSourceWarehouseId : ""} onChange={changeSourceWarehouse}
                   disabled={!commandsAdmitted || !launchAvailability.fresh}
                   placeholder={i18n.language.startsWith("ar") ? "اختر مستودع المصدر" : "Select source warehouse"} />
@@ -2419,7 +2474,7 @@ function DispatchSession() {
                     status={tabReady && launchResourcesReady ? commercialPreflight.status : "choose"}
                     evidence={tabReady && launchResourcesReady ? commercialPreflight.evidence : null}
                     onRefresh={commercialPreflight.refresh}
-                    onNavigateToTab={(next) => { if (tabAllowed(next)) setActiveTab(next); }}
+                    onNavigateToTab={(next) => { if (tabAllowed(next)) handleTabChange(next); }}
                     canNavigateToTab={(next) => tabAllowed(next)} />
                 </div>
               </div>
@@ -2453,8 +2508,11 @@ function DispatchSession() {
                   product window scrolling; it is NOT a third card. */}
               <div data-testid="dispatch-launch-floating-action" className="pointer-events-none sticky bottom-2 z-20 bg-transparent px-3 pb-2 pt-0">
                 <div className="flex items-center justify-end">
+                  {checkingLaunch && <span id="dispatch-launch-checking" role="status"
+                    className="me-2 text-xs text-slate-600">{t("dispatchRouteLoad.checkingLaunch")}</span>}
                   <button
-                    disabled={!commandsAdmitted || !launchResourcesReady || !readParts.shops || !canLaunch || !commercialPreflight.canLaunch || routeLaunch.busy ||
+                    aria-describedby={checkingLaunch ? "dispatch-launch-checking" : undefined}
+                    disabled={!commandsAdmitted || !launchResourcesReady || !launchShopsReady || !canLaunch || !commercialPreflight.canLaunch || routeLaunch.busy ||
                       routeLaunch.hasUnresolved || Boolean(routeLaunchPendingOwner) ||
                       Object.values(routeLoadTargets).some(value => value === INVALID_ROUTE_LOAD_TARGET)}
                     onClick={() => { void handleDispatchRoute(); }}
@@ -3010,7 +3068,7 @@ function DispatchSession() {
                 onClick={async () => {
                   const discarded = await handleCancelReorder();
                   if (discarded) {
-                    setActiveTab(unsavedTabPrompt);
+                    openDispatchTab(unsavedTabPrompt);
                     setUnsavedTabPrompt(null);
                   }
                 }}
@@ -3022,7 +3080,7 @@ function DispatchSession() {
                 onClick={async () => {
                   const success = await handleSaveReorder();
                   if (success) {
-                    setActiveTab(unsavedTabPrompt);
+                    openDispatchTab(unsavedTabPrompt);
                     setUnsavedTabPrompt(null);
                   }
                 }}

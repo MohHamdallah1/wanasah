@@ -1,5 +1,7 @@
 export const dispatchRouteLoad = {
   ar: {
+    checkingResources: "جارٍ التحقق…",
+    checkingLaunch: "جارٍ التحقق من جاهزية الإطلاق…",
     unavailable: "المورد المحدد غير متاح؛ راجع السبب عند القائمة واختر موردًا مصرحًا",
     selectResources: "اختر المنطقة والمندوب والسيارة ومستودع المصدر.",
     warehouseUnverified: "تعذر التحقق من حالة مستودع المصدر. راجع الاتصال والصلاحيات ثم أعد التحقق.",
@@ -26,6 +28,8 @@ export const dispatchRouteLoad = {
     currentBase: "الكمية بالوحدة الأساسية",
   },
   en: {
+    checkingResources: "Checking…",
+    checkingLaunch: "Checking launch readiness…",
     unavailable: "A selected resource is unavailable. Review its status and choose an authorized option.",
     selectResources: "Select a zone, representative, vehicle and source warehouse.",
     warehouseUnverified: "Check your connection and access, then verify the source warehouse status again.",

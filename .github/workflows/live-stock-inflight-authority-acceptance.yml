@@ -745,6 +745,8 @@ jobs:
           shortage_release_mode = shortage_release_policy["shortage_1077_1078_mode"]
           shortage_release_policy["shortage_1077_1078_selftest"]()
           def ownership_mode(candidate):
+              if candidate == shortage_release_policy["LAUNCH_UX_STABILITY_EXACT"]:
+                  return "LAUNCH_UX_STABILITY_EXACT"
               if candidate == shortage_release_policy["ROUTE_LAUNCH_1090_EXACT"]:
                   return "ROUTE_LAUNCH_1090_EXACT"
               if shortage_release_mode(candidate): return 'SHORTAGE_1077_1078_EXACT'

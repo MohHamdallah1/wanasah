@@ -189,7 +189,7 @@ describe("M05 signed live availability — single four selectors", () => {
     rerender({ ...props, admitted: false });
     expect(result.current.fresh).toBe(false);
     expect(result.current.data?.zones[1]?.label).toBe("Zone B");
-    rerender({ ...props, admitted: true });
+    rerender({ ...props, admitted: true, routeEvidence: "signed-route-2" });
     await waitFor(() => expect(reads).toBe(2));
     expect(result.current.data?.zones[1]?.label).toBe("Zone B");
     expect(result.current.fresh).toBe(false);
