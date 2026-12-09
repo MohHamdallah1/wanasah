@@ -56,15 +56,20 @@ jobs:
           scope = runpy.run_path(str(scope_path)) if scope_path.is_file() else {}
           if "M06_FILES" in scope:
               assert scope["M06_FILES"] == exact, "M06 and X02 exact manifests diverged"
-          # The original seven-path release and its unified-release manifest
-          # remain exact. Permit only the existing visual spec to be maintained
-          # separately, with this workflow included only when its scope needs
-          # maintenance. No runtime path is allowed by this mode.
+          # Preserve the historical seven-path and unified-release contracts.
+          # Allow maintenance only of the two existing acceptance tests, alone
+          # or together, optionally including this workflow for scope maintenance.
+          # No runtime file, other test, or workflow-only diff is permitted.
           visual_spec = {"dashboard/e2e/dispatch-m06-owner-visual.spec.ts"}
-          visual_workflow = {".github/workflows/dispatch-m06-owner-acceptance.yml"}
+          postgres_spec = {"wa_backend/tests/test_dispatch_m06_owner_acceptance_postgres.py"}
+          maintenance_workflow = {".github/workflows/dispatch-m06-owner-acceptance.yml"}
+          maintenance_modes = tuple(
+              mode for tests in (visual_spec, postgres_spec, visual_spec | postgres_spec)
+              for mode in (tests, tests | maintenance_workflow)
+          )
           def allowed(paths):
-              if paths == visual_spec or paths == visual_spec | visual_workflow:
-                  return "M06_VISUAL_MAINTENANCE_ONLY"
+              if paths in maintenance_modes:
+                  return "M06_TEST_MAINTENANCE_ONLY"
               if paths == exact:
                   return "M06_TEST_ONLY_OWNER_SCOPE"
               if scope.get("unified_release_mode", lambda _: False)(paths):
@@ -80,13 +85,13 @@ jobs:
               try: allowed(paths)
               except AssertionError: return
               raise AssertionError(f"M06 accepted incomplete/foreign scope: {sorted(paths)}")
-          assert allowed(visual_spec) == "M06_VISUAL_MAINTENANCE_ONLY"
-          assert allowed(visual_spec | visual_workflow) == "M06_VISUAL_MAINTENANCE_ONLY"
+          assert len(maintenance_modes) == 6
           denied(set())
-          denied(visual_workflow)
-          for extra in exact - visual_spec - visual_workflow:
-              denied(visual_spec | {extra})
-              denied(visual_spec | visual_workflow | {extra})
+          denied(maintenance_workflow)
+          for maintenance in maintenance_modes:
+              assert allowed(maintenance) == "M06_TEST_MAINTENANCE_ONLY"
+              for extra in exact - visual_spec - postgres_spec - maintenance_workflow:
+                  denied(maintenance | {extra})
           for missing in exact:
               denied(exact-{missing})
           for foreign in (
@@ -97,8 +102,8 @@ jobs:
               "wa_backend/domains/representative_settlement_multi_vehicle/application.py",
           ):
               denied(exact|{foreign})
-              denied(visual_spec|{foreign})
-              denied(visual_spec|visual_workflow|{foreign})
+              for maintenance in maintenance_modes:
+                  denied(maintenance | {foreign})
           unified = scope.get("UNIFIED_RELEASE_FILES")
           if unified is not None:
               assert len(unified) == 74
