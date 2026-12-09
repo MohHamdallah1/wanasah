@@ -135,14 +135,16 @@ async def test_owner_a_b_a_cross_route_stale_auth_race_without_phantom_stock(gat
         assert route.status == "postponed"
     assert (await _physical(g, g.location), await _physical(g, b_location)) == (88, 60)
 
-    # TWO genuinely distinct manager UUIDs compete for the same B revision.
-    # The DB lock/CAS, not frontend disabled buttons, decides the winner.
+    # Two distinct request UUIDs from the SAME authenticated manager
+    # compete for the same B revision. This is a same-actor concurrency test,
+    # not a two-manager authorization test. The DB lock/CAS decides the winner.
     candidate_1 = _intent(
         "RESUME", 1, driver=g.field.driver.id, vehicle=b_vehicle, custody=1,
     )
     candidate_2 = _intent(
         "RESUME", 1, driver=g.field.driver.id, vehicle=b_vehicle, custody=1,
     )
+    assert candidate_1["request_id"] != candidate_2["request_id"]
     results = await asyncio.gather(
         g.client.put(r2, headers=manager, json=candidate_1),
         g.client.put(r2, headers=manager, json=candidate_2),

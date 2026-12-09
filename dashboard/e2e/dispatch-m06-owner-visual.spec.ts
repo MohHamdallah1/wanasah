@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, test, type Page, type Request } from "playwright/test";
 import { mkdirSync, readFileSync } from "node:fs";
 
 // Genuine D12 restricted PG16/HTTP on the now M05-merged exact MAIN.
@@ -34,14 +34,17 @@ async function navigate(page: Page, target: "dispatch" | "products", mobile: boo
 
 function sampleReentry(expectedRouteRows: number) {
   const w = window as any;
-  const started = performance.now();
   const samples: Array<{
     tabs: number; shell: boolean; routeRows: number; warmDataMissing: boolean;
     falseZero: boolean; falseSkeleton: boolean; docWidth: number; viewport: number;
   }> = [];
-  w.__m06Samples = samples;
-  function frame() {
+  // Arm before navigation so the first Dispatch frame cannot be missed.
+  // The 1100 ms measurement starts only when Dispatch actually returns.
+  const probe = { samples, started: null as number | null, finished: null as number | null };
+  w.__m06Reentry = probe;
+  function frame(now: number) {
     if (location.pathname === "/dispatch") {
+      probe.started ??= now;
       const board = document.querySelector(".dispatch-board");
       const shell = board?.querySelector('[data-testid="dispatch-shared-topbar"]');
       const stage = document.querySelector(".dashboard-main-stage");
@@ -59,8 +62,15 @@ function sampleReentry(expectedRouteRows: number) {
         falseSkeleton: Boolean(document.querySelector('[data-testid="dispatch-quiet-loading"]')),
         docWidth: document.documentElement.scrollWidth, viewport: innerWidth,
       });
+      if (now - probe.started >= 1100) {
+        probe.finished = now;
+        return;
+      }
+    } else if (probe.started !== null) {
+      // An interrupted return is not a complete measurement.
+      return;
     }
-    if (performance.now() - started < 1100) requestAnimationFrame(frame);
+    requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
 }
@@ -99,11 +109,16 @@ for (const language of ["ar", "en"] as const) {
       await page.evaluate(sampleReentry, before);
       await navigate(page, "dispatch", width === 390);
       await expect(page.locator(".dispatch-route-row").first()).toBeVisible({ timeout: 45000 });
-      await page.waitForTimeout(1200);
-      const samples = await page.evaluate(() => ((window as any).__m06Samples ?? []) as Array<{
+      await page.waitForFunction(() => (window as any).__m06Reentry?.finished != null,
+        undefined, { timeout: 10000 });
+      const { samples, measuredMs } = await page.evaluate(() => {
+        const probe = (window as any).__m06Reentry;
+        return { samples: probe.samples, measuredMs: probe.finished - probe.started };
+      }) as { samples: Array<{
         shell: boolean; tabs: number; routeRows: number; warmDataMissing: boolean;
         falseZero: boolean; falseSkeleton: boolean; docWidth: number; viewport: number;
-      }>);
+      }>; measuredMs: number };
+      expect(measuredMs, "Measure the full window after the first Dispatch frame").toBeGreaterThanOrEqual(1100);
       expect(samples.length, "Actual SPA return must be measured in Chromium frames").toBeGreaterThan(0);
       expect(samples.filter(s => s.falseZero).length, "No visibly blank Dashboard after signed admission").toBe(0);
       expect(samples.filter(s => s.warmDataMissing).length,
@@ -117,15 +132,39 @@ for (const language of ["ar", "en"] as const) {
       // Launch is the first place the D15 contract permits a real Shops GET.
       const launch = page.getByRole("tab", { name: language === "ar" ? "إطلاق خط جديد" : "Launch new route" });
       await expect(launch).toBeEnabled({ timeout: 25000 });
-      await launch.click();
-      await expect(launch).toHaveAttribute("aria-selected", "true");
-      await expect.poll(() => traffic.get("/dispatch/shops") ?? 0, { timeout: 35000 }).toBeGreaterThan(0);
-      await expect(page.getByTestId("dispatch-launch-workspace")).toBeVisible();
-      // Never manufacture a real authorized car to make an inactive selector
-      // look green. Check the actual signed resource endpoint and native
-      // disabled evidence; the product prompt may correctly ask for a car.
-      await expect.poll(() => traffic.get("/dispatch/launch/resource-availability") ?? 0,
-        { timeout: 30000 }).toBeGreaterThan(0);
+      // A response from a request issued before Launch must not satisfy this
+      // check, even if that response arrives after the click.
+      const launchRequests = new WeakSet<Request>();
+      const launchTraffic = new Map<string, number>();
+      const trackLaunchRequest = (request: Request) => {
+        const path = new URL(request.url()).pathname;
+        if (request.method() === "GET" &&
+          (path === "/dispatch/shops" || path === "/dispatch/launch/resource-availability")) {
+          launchRequests.add(request);
+        }
+      };
+      const trackLaunchResponse = (response: import("playwright/test").Response) => {
+        if (response.status() !== 200 || !launchRequests.has(response.request())) return;
+        const path = new URL(response.url()).pathname;
+        launchTraffic.set(path, (launchTraffic.get(path) ?? 0) + 1);
+      };
+      page.on("request", trackLaunchRequest);
+      page.on("response", trackLaunchResponse);
+      try {
+        await launch.click();
+        await expect(launch).toHaveAttribute("aria-selected", "true");
+        await expect.poll(() => launchTraffic.get("/dispatch/shops") ?? 0,
+          { timeout: 35000 }).toBeGreaterThan(0);
+        await expect(page.getByTestId("dispatch-launch-workspace")).toBeVisible();
+        // Never manufacture a real authorized car to make an inactive selector
+        // look green. Check the actual signed resource endpoint and native
+        // disabled evidence; the product prompt may correctly ask for a car.
+        await expect.poll(() => launchTraffic.get("/dispatch/launch/resource-availability") ?? 0,
+          { timeout: 30000 }).toBeGreaterThan(0);
+      } finally {
+        page.off("request", trackLaunchRequest);
+        page.off("response", trackLaunchResponse);
+      }
       const blocked: Record<string, number> = {};
       for (const kind of ["zones", "drivers", "vehicles", "warehouses"] as const) {
         const control = page.getByTestId("m05-launch-" + kind);
@@ -146,7 +185,9 @@ for (const language of ["ar", "en"] as const) {
       await page.screenshot({ path: info.outputPath("owner-launch.png"), fullPage: true });
       const summary = {
         language, width, routeRows: before, sampledFrames: samples.length,
+        reentryMeasuredMs: measuredMs,
         realSignedResponses: Object.fromEntries(traffic),
+        launchSignedResponses: Object.fromEntries(launchTraffic),
         blockedResourceCounts: blocked,
         warmDataMissing: samples.filter(s => s.warmDataMissing).length,
         mobile: width === 390,
