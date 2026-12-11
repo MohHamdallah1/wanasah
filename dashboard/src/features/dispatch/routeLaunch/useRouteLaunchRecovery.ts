@@ -26,6 +26,7 @@ type Stored = DurableCommand<RouteLaunchIntent>;
 type Inputs = {
   actor: RouteLaunchActor;
   authorized: () => boolean;
+  canPost?: () => boolean;
   current: () => boolean;
   fetch: AuthFetch;
 };
@@ -38,7 +39,7 @@ const sameId = (a: RouteLaunchIntent, b: RouteLaunchIntent) =>
  * A persisted UUID + business payload survives lost 201, navigation, reload and
  * same-actor login. Authorization is ALWAYS rechecked by genuine Backend GET.
  */
-export function createRouteLaunchRecovery({ actor, authorized, current, fetch }: Inputs) {
+export function createRouteLaunchRecovery({ actor, authorized, canPost = authorized, current, fetch }: Inputs) {
   const scope = routeLaunchScopeKey(actor);
   const pendingKey = routeLaunchPendingKey(actor.actorScope);
   // An uncertain original in Warehouse A blocks a new UUID in Warehouse B.
@@ -119,6 +120,7 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
   };
 
   const postOriginal = async (command: Stored, token: number): Promise<RouteLaunchOutcome> => {
+    if (!canPost()) return unknown(command.requestId);
     try {
       const body = JSON.stringify({ ...command.payload, request_id: command.requestId });
       const raw = await call("/dispatch/route", { method: "POST", body }, token);
@@ -174,7 +176,7 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
           }
           if (checkAccess(token)) return cancelled(token);
           if (kind === "launch") {
-            if (!supplied) return { kind: "blocked" };
+            if (!supplied || !canPost()) return { kind: "blocked" };
             let normalized: RouteLaunchIntent;
             try {
               normalized = routeLaunchIntent(supplied);
@@ -252,6 +254,7 @@ export type UseRouteLaunchRecoveryOptions = {
   actor: RouteLaunchActor | null;
   session: DashboardSession;
   authorized: boolean;
+  canPost?: boolean;
   language: string;
   fetch: AuthFetch;
   onCommitted?: (receipt: Extract<RouteLaunchOutcome, { kind: "committed" }>["receipt"]) => void;
@@ -262,13 +265,13 @@ export type UseRouteLaunchRecoveryOptions = {
  * responses from old principals/permissions are never admitted.
  */
 export function useRouteLaunchRecovery({
-  actor, session, authorized, language, fetch, onCommitted,
+  actor, session, authorized, canPost = authorized, language, fetch, onCommitted,
 }: UseRouteLaunchRecoveryOptions) {
   const [result, setResult] = useState<RouteLaunchOutcome>({ kind: "idle" });
   const [busy, setBusy] = useState(false);
   const [restoring, setRestoring] = useState(true);
-  const latest = useRef({ authorized, onCommitted, fetch });
-  latest.current = { authorized, onCommitted, fetch };
+  const latest = useRef({ authorized, canPost, onCommitted, fetch });
+  latest.current = { authorized, canPost, onCommitted, fetch };
   const key = actor && routeLaunchActorMatchesSession(actor, session.identity)
     ? (() => { try { return routeLaunchScopeKey(actor); } catch { return null; } })() : null;
   const controller = useMemo(() => {
@@ -277,6 +280,7 @@ export function useRouteLaunchRecovery({
       actor,
       current: () => isDashboardSessionCurrent(session),
       authorized: () => latest.current.authorized,
+      canPost: () => latest.current.canPost,
       fetch: (path, options) => latest.current.fetch(path, options),
     });
     // Deliberately reset only on verified actor/scope/login generation.

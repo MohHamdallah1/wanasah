@@ -526,7 +526,8 @@ function DispatchSession() {
   [actorScope, selectedSourceWarehouseId, selectedVehicleId]);
   const routeLaunch = useRouteLaunchRecovery({
     actor: routeLaunchActor, session: session!,
-    authorized: Boolean(canLaunch && dispatchReadState === "ready" && isWarehouseOpen),
+    authorized: Boolean(canLaunch && dispatchReadState === "ready"),
+    canPost: isWarehouseOpen,
     language: i18n.language, fetch: authenticatedFetch,
   });
   const routeLaunchPendingOwner = (() => {
@@ -2413,7 +2414,7 @@ function DispatchSession() {
                         {(routeLaunch.result.kind === "unknown" || routeLaunch.result.kind === "conflict") && (
                           <>
                           <button type="button" data-testid="d07-retry-original"
-                            disabled={!canLaunch || routeLaunch.busy}
+                            disabled={!canLaunch || !isWarehouseOpen || routeLaunch.busy}
                             onClick={() => { void verifyRouteLaunchOriginal("retry"); }}
                             className="rounded-lg bg-[#1e87bb] px-3 py-2 font-bold text-white disabled:opacity-50">
                             {i18n.language.startsWith("ar") ? "إعادة محاولة الطلب الأصلي" : "Retry original request"}
