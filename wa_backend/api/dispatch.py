@@ -1537,6 +1537,13 @@ async def _dispatch_set_load_plan_target(
 # =========================================
 # 6. إطلاق خط سير جديد وحفظ الحمولة - Unified Inventory Engine
 # =========================================
+def _route_launch_resource_error(payload, status: int, code: str, legacy_message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status,
+        detail={"code": code} if payload.request_id is not None else legacy_message,
+    )
+
+
 async def _route_launch_error_detail(db, company_id, payload, exc):
     context = {}
     if isinstance(exc, InventoryStocktakeLockError):
@@ -1627,7 +1634,9 @@ async def dispatch_route(
             )
         ).scalar_one_or_none()
         if driver is None:
-            raise HTTPException(status_code=404, detail="المندوب غير موجود أو غير فعال.")
+            raise _route_launch_resource_error(
+                payload, 404, "DISPATCH_ROUTE_REPRESENTATIVE_UNAVAILABLE", "المندوب غير موجود أو غير فعال.",
+            )
 
         vehicle = (
             await db.execute(
@@ -1643,9 +1652,9 @@ async def dispatch_route(
         if vehicle is None:
             raise HTTPException(status_code=404, detail="السيارة غير موجودة داخل الشركة.")
         if not vehicle_is_operational(vehicle):
-            raise HTTPException(
-                status_code=409,
-                detail="السيارة غير جاهزة للتشغيل لأنها متوقفة أو في الصيانة.",
+            raise _route_launch_resource_error(
+                payload, 409, "DISPATCH_ROUTE_VEHICLE_NOT_OPERATIONAL",
+                "السيارة غير جاهزة للتشغيل لأنها متوقفة أو في الصيانة.",
             )
 
         zone = (
@@ -1661,7 +1670,9 @@ async def dispatch_route(
             )
         ).scalar_one_or_none()
         if zone is None:
-            raise HTTPException(status_code=404, detail="المنطقة غير موجودة أو مؤرشفة.")
+            raise _route_launch_resource_error(
+                payload, 404, "DISPATCH_ROUTE_ZONE_UNAVAILABLE", "المنطقة غير موجودة أو مؤرشفة.",
+            )
 
         source_location = await _dispatch_source_warehouse(
             db,
@@ -1719,12 +1730,10 @@ async def dispatch_route(
             )
         ).scalar_one_or_none()
         if active_session is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "مرفوض: لا يمكن إطلاق خط سير جديد أو تبديل عهدة المندوب أثناء WorkSession نشطة. "
-                    "استخدم تعديل حمولة المسار الحالي أو أنهِ الجلسة أولاً."
-                ),
+            raise _route_launch_resource_error(
+                payload, 409, "DISPATCH_ROUTE_ACTIVE_SESSION",
+                "مرفوض: لا يمكن إطلاق خط سير جديد أو تبديل عهدة المندوب أثناء WorkSession نشطة. "
+                "استخدم تعديل حمولة المسار الحالي أو أنهِ الجلسة أولاً.",
             )
 
         previous_unsettled = (
@@ -1741,9 +1750,9 @@ async def dispatch_route(
             )
         ).scalar_one_or_none()
         if previous_unsettled is not None:
-            raise HTTPException(
-                status_code=409,
-                detail="المندوب لديه جلسة سابقة بانتظار التسوية المالية ولا يمكن إطلاق يوم جديد له.",
+            raise _route_launch_resource_error(
+                payload, 409, "DISPATCH_ROUTE_UNSETTLED_SESSION",
+                "المندوب لديه جلسة سابقة بانتظار التسوية المالية ولا يمكن إطلاق يوم جديد له.",
             )
 
         # Zone is reserved even by postponed; live driver/vehicle are

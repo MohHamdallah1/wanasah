@@ -108,6 +108,14 @@ interface VehicleInventoryPayload {
   product_name?: string;
 }
 
+const routeResourceRejectionCopy: Record<string, string> = {
+  DISPATCH_ROUTE_REPRESENTATIVE_UNAVAILABLE: "representativeUnavailable",
+  DISPATCH_ROUTE_VEHICLE_NOT_OPERATIONAL: "vehicleNotOperational",
+  DISPATCH_ROUTE_ZONE_UNAVAILABLE: "zoneUnavailable",
+  DISPATCH_ROUTE_ACTIVE_SESSION: "activeSession",
+  DISPATCH_ROUTE_UNSETTLED_SESSION: "unsettledSession",
+};
+
 interface ArchivedZonePayload {
   id: string;
   name: string;
@@ -507,12 +515,21 @@ function DispatchSession() {
   const [vehicleInventoryLoadedForSelection, setVehicleInventoryLoadedForSelection] = useState<string | null>(null);
   const completedVehicleLoadRef = useRef<string | null>(null);
   const [vehicleInventoryReloadKey, setVehicleInventoryReloadKey] = useState(0);
+  const [stockReview, setStockReview] = useState<{
+    scope: string; requestId: string; phase: "loading" | "failed" | "review" | "accepted";
+    changedUnits?: string[];
+  } | null>(null);
+  const stockRefreshRef = useRef<{
+    scope: string; requestId: string;
+    expected: Record<string, Quantity>; edits: Record<string, Quantity>;
+    units: Record<string, RouteLoadUom>; names: Record<string, string>;
+  } | null>(null);
+  const processedLaunchRejection = useRef<string | null>(null);
   const activeRouteContext = pendingRoutes.find((route) => route.id === activeRoute?.id) ?? activeRoute;
   const vehicleLoadContext = JSON.stringify([presentationProductScope, selectedVehicleId, isRouteModalOpen
     ? [activeRouteContext?.id, activeRouteContext?.sourceWarehouseId] : selectedSourceWarehouseId]);
-  const vehicleLoadSelectionContext = JSON.stringify([
-    vehicleLoadContext, selectedZoneId, selectedDriverId, vehicleInventoryReloadKey,
-  ]);
+  const vehicleLoadScope = JSON.stringify([vehicleLoadContext, selectedZoneId, selectedDriverId]);
+  const vehicleLoadSelectionContext = JSON.stringify([vehicleLoadScope, vehicleInventoryReloadKey]);
   const vehicleCustodyReady = Boolean(presentationProductScope && selectedVehicleId &&
     vehicleInventoryLoadedForContext === vehicleLoadContext &&
     vehicleInventoryLoadedForSelection === vehicleLoadSelectionContext);
@@ -571,6 +588,63 @@ function DispatchSession() {
       grants.launch && launchResourcesReady && !dispatchDeniedRef.current),
     fetch: authenticatedFetch,
   });
+  const launchResult = routeLaunch.result;
+  const selectedRejection = !isRouteModalOpen && launchResult.kind === "rejected" &&
+    launchResult.intent.source_location_id === Number(selectedSourceWarehouseId) &&
+    launchResult.intent.vehicle_id === Number(selectedVehicleId) &&
+    launchResult.intent.zone_id === Number(selectedZoneId) &&
+    launchResult.intent.driver_id === Number(selectedDriverId) ? launchResult : null;
+  const currentStockReview = stockReview?.scope === vehicleLoadScope ? stockReview : null;
+  const pendingStockReview = (currentStockReview !== null && currentStockReview.phase !== "accepted") ||
+    (selectedRejection?.rejection.code === "DISPATCH_VEHICLE_LOAD_CHANGED" &&
+      currentStockReview?.requestId !== selectedRejection.requestId);
+
+  const reloadStockForReview = useCallback(() => {
+    const refresh = stockRefreshRef.current;
+    if (!refresh || refresh.scope !== vehicleLoadScope) return;
+    completedVehicleLoadRef.current = null;
+    setVehicleInventoryLoadedForSelection(null);
+    setStockReview({ scope: refresh.scope, requestId: refresh.requestId, phase: "loading" });
+    setVehicleInventoryReloadKey(key => key + 1);
+  }, [vehicleLoadScope]);
+
+  useEffect(() => {
+    if (stockRefreshRef.current?.scope !== vehicleLoadScope) stockRefreshRef.current = null;
+    setStockReview(previous => previous?.scope === vehicleLoadScope ? previous : null);
+  }, [vehicleLoadScope]);
+
+  useEffect(() => {
+    if (!selectedRejection || processedLaunchRejection.current === selectedRejection.requestId) return;
+    const { requestId, rejection: { code }, intent } = selectedRejection;
+    if (code === "DISPATCH_VEHICLE_LOAD_CHANGED") {
+      if (!vehicleCustodyReady) return;
+      // Keep actual edits. Quantities merely prefilled from the old custody
+      // snapshot follow the new read instead of creating unintended movements.
+      const edits = Object.fromEntries([...new Set([
+        ...Object.keys(routeLoadCurrent), ...Object.keys(routeLoadTargets),
+      ])].map(id => [id, routeLoadTargets[id] ?? "0"]).filter(([id, target]) =>
+        target !== (routeLoadCurrent[id] ?? "0")));
+      stockRefreshRef.current = {
+        scope: vehicleLoadScope, requestId, expected: intent.expected_inventory_base,
+        edits, units: routeLoadUnits, names: routeLoadNames,
+      };
+      reloadStockForReview();
+    } else if (routeResourceRejectionCopy[code] || [
+      "ZONE_RESERVED_BY_OTHER_ROUTE", "LIVE_LEGACY_RESOURCE_CONFLICT", "LIVE_PERIOD_RESOURCE_CONFLICT",
+      "TARGET_FIELD_IDENTITY_UNVERIFIED", "VEHICLE_CURRENT_CUSTODIAN_NOT_ACCEPTED",
+    ].includes(code)) {
+      setCustodyAvailabilityRevision(revision => revision + 1);
+    } else if (code === "DISPATCH_LOAD_STOCKTAKE") {
+      sourceWarehouseAudit.retry();
+      commercialPreflight.refresh();
+    } else if (code === "DISPATCH_LOAD_VEHICLE_RESERVED" ||
+        /^(PRICE_|PRICING_|TAX_|OFFER_|ROUNDING_|COMMERCIAL_)/.test(code)) {
+      commercialPreflight.refresh();
+    }
+    processedLaunchRejection.current = requestId;
+  }, [selectedRejection, vehicleCustodyReady, vehicleLoadScope, routeLoadCurrent, routeLoadTargets,
+    routeLoadUnits, routeLoadNames, reloadStockForReview, commercialPreflight.refresh, sourceWarehouseAudit.retry]);
+
   // A verified original UUID receipt is business truth, even when its first
   // HTTP 201 disappeared. Clear ONLY the original D10 route-load draft.
   useEffect(() => {
@@ -636,12 +710,12 @@ function DispatchSession() {
 
   useEffect(() => {
     if (!actorScope || accessState !== "ready" || dispatchReadState !== "ready" || !grants.launch ||
-        !vehicleCustodyReady || isRouteModalOpen || !selectedSourceWarehouseId ||
+        !vehicleCustodyReady || pendingStockReview || isRouteModalOpen || !selectedSourceWarehouseId ||
         !selectedVehicleId || !selectedZoneId || !selectedDriverId) return;
     saveRouteLoadDraft(actorScope, selectedSourceWarehouseId, selectedVehicleId,
       selectedZoneId, selectedDriverId, routeLoadCurrent, routeLoadTargets, routeLoadUnits);
   }, [actorScope, accessState, dispatchReadState, grants.launch, vehicleCustodyReady,
-    isRouteModalOpen, selectedSourceWarehouseId, selectedVehicleId,
+    pendingStockReview, isRouteModalOpen, selectedSourceWarehouseId, selectedVehicleId,
     selectedZoneId, selectedDriverId, routeLoadCurrent, routeLoadTargets, routeLoadUnits]);
 
   const changeSourceWarehouse = (warehouseId: string) => {
@@ -1048,6 +1122,7 @@ function DispatchSession() {
     setRouteLoadTargets({});
     setRouteLoadUnits({});
     setRouteLoadNames({});
+    const refresh = stockRefreshRef.current?.scope === vehicleLoadScope ? stockRefreshRef.current : null;
     const requestedVehicleId = selectedVehicleId;
     const requestedZoneId = selectedZoneId;
     const requestedDriverId = selectedDriverId;
@@ -1062,7 +1137,7 @@ function DispatchSession() {
       choicesRef.current.launchZone === requestedZoneId &&
       choicesRef.current.driver === requestedDriverId;
     authenticatedFetch(`/dispatch/inventory/${requestedVehicleId}`, {
-      signal: controller.signal,
+      signal: controller.signal, cache: "no-store",
     })
       .then(async (data) => {
         if (!selectedRead()) return;
@@ -1074,8 +1149,10 @@ function DispatchSession() {
         if (!isRouteModalOpen && actorScope && grants.launch) {
           // Draft targets can include SKUs omitted from the positive stock read.
           // A bounded signed UOM lookup runs only for such a stored draft.
-          const missing = routeLoadDraftMissingUnits(actorScope, selectedSourceWarehouseId,
-            requestedVehicleId, requestedZoneId, requestedDriverId, precise.current, precise.units);
+          const missing = refresh
+            ? Object.keys(refresh.edits).filter(id => !precise.units[id])
+            : routeLoadDraftMissingUnits(actorScope, selectedSourceWarehouseId,
+              requestedVehicleId, requestedZoneId, requestedDriverId, precise.current, precise.units);
           for (let offset = 0; offset < missing.length; offset += 100) {
             const query = new URLSearchParams({ vehicle_id: requestedVehicleId });
             for (const id of missing.slice(offset, offset + 100)) query.append("product_ids", id);
@@ -1087,16 +1164,36 @@ function DispatchSession() {
           }
         }
         setRouteLoadCurrent(precise.current);
-        const saved = !isRouteModalOpen && actorScope && grants.launch
+        const saved = !refresh && !isRouteModalOpen && actorScope && grants.launch
           ? restoreRouteLoadDraft(actorScope, selectedSourceWarehouseId, selectedVehicleId,
               selectedZoneId, selectedDriverId, precise.current, precise.units)
           : null;
-        setRouteLoadTargets(saved ?? { ...precise.current });
-        setRouteLoadUnits(precise.units);
-        setRouteLoadNames(Object.fromEntries(data.map((raw) => {
+        const targets = saved ?? { ...precise.current };
+        const names = Object.fromEntries(data.map((raw) => {
           const item = raw as VehicleInventoryPayload & { product_name?: string };
           return [String(item.product_id), String(item.product_name || item.product_id)];
-        })));
+        }));
+        if (refresh) {
+          const changedUnits: string[] = [];
+          for (const [id, target] of Object.entries(refresh.edits)) {
+            const unit = precise.units[id];
+            const previous = refresh.units[id];
+            const unchanged = unit && previous && routeLoadUomIdentity(unit) === routeLoadUomIdentity(previous);
+            targets[id] = unchanged ? target : INVALID_ROUTE_LOAD_TARGET;
+            if (refresh.names[id] && unit) names[id] ??= refresh.names[id];
+            if (!unchanged) changedUnits.push(id);
+          }
+          const stockChanged = [...new Set([...Object.keys(refresh.expected), ...Object.keys(precise.current)])]
+            .some(id => (refresh.expected[id] ?? "0") !== (precise.current[id] ?? "0"));
+          stockRefreshRef.current = null;
+          setStockReview({
+            scope: refresh.scope, requestId: refresh.requestId,
+            phase: stockChanged || changedUnits.length ? "review" : "accepted", changedUnits,
+          });
+        }
+        setRouteLoadTargets(targets);
+        setRouteLoadUnits(precise.units);
+        setRouteLoadNames(names);
         completedVehicleLoadRef.current = vehicleLoadSelectionContext;
         setVehicleInventoryLoadedForContext(vehicleLoadContext);
         setVehicleInventoryLoadedForSelection(vehicleLoadSelectionContext);
@@ -1106,12 +1203,13 @@ function DispatchSession() {
         setVehicleInventoryLoadedForContext(null);
         setVehicleInventoryLoadedForSelection(null);
         completedVehicleLoadRef.current = null;
-        toast.error(apiErrorMessage(err, t("dispatchAdjustLoad.loadError")));
+        if (refresh) setStockReview({ scope: refresh.scope, requestId: refresh.requestId, phase: "failed" });
+        else toast.error(apiErrorMessage(err, t("dispatchAdjustLoad.loadError")));
       });
 
     return () => controller.abort();
   }, [selectedVehicleId, selectedZoneId, selectedDriverId, vehicleLoadContext,
-    vehicleLoadSelectionContext, actorScope, accessState, dispatchReadState,
+    vehicleLoadScope, vehicleLoadSelectionContext, actorScope, accessState, dispatchReadState,
     authenticatedFetch, t]);
 
   useEffect(() => { setIsEditMode(false); setSelectedShopIds([]); setHasUnsavedChanges(false); }, [activeTab]);
@@ -1268,8 +1366,8 @@ function DispatchSession() {
     if (!isWarehouseOpen) {
       return toast.error(t("dispatchRouteLoad.warehouseUnverified"));
     }
-    if (!vehicleCustodyReady) {
-      return toast.info(t("dispatchRouteLoad.custodyRequired"));
+    if (!vehicleCustodyReady || completedVehicleLoadRef.current !== vehicleLoadSelectionContext || pendingStockReview) {
+      return toast.info(t(pendingStockReview ? "dispatchRouteLoad.reviewRefreshedStock" : "dispatchRouteLoad.custodyRequired"));
     }
 
     const targetShops = shops.filter(s => s.zoneId === selectedZoneId && !s.archived);
@@ -1366,6 +1464,10 @@ function DispatchSession() {
       });
       const outcome = await routeLaunch.launch(intent);
       if (!admitted()) return;
+      if (outcome.kind === "rejected" && outcome.rejection.code === "DISPATCH_VEHICLE_LOAD_CHANGED" &&
+          stillSelected() && completedVehicleLoadRef.current === vehicleLoadSelectionContext) {
+        completedVehicleLoadRef.current = null;
+      }
       if (outcome.kind === "unknown" || outcome.kind === "conflict" ||
           outcome.kind === "blocked" || outcome.kind === "busy") {
         toast.info(routeLaunchOutcomeMessage(i18n.language, outcome));
@@ -2003,16 +2105,13 @@ function DispatchSession() {
       selectedSourceWarehouseId && (!commandsAdmitted || !launchAvailability.fresh ||
         !launchShopsReady || commercialPreflight.status === "loading" || routeLaunch.restoring)
     );
-  const launchResult = routeLaunch.result;
-  const rejection = tabReady && launchResult.kind === "rejected" &&
-    String(launchResult.intent.zone_id) === selectedZoneId &&
-    String(launchResult.intent.driver_id) === selectedDriverId &&
-    String(launchResult.intent.source_location_id) === selectedSourceWarehouseId &&
-    String(launchResult.intent.vehicle_id) === selectedVehicleId &&
-    (!launchResult.rejection.productId ||
-      (launchResult.intent.inventory_base[launchResult.rejection.productId] ?? "0") ===
-        (routeLoadTargets[launchResult.rejection.productId] ?? "0"))
-    ? launchResult.rejection : null;
+  const rejection = tabReady && selectedRejection &&
+    !(selectedRejection.rejection.code === "DISPATCH_VEHICLE_LOAD_CHANGED" &&
+      currentStockReview?.phase === "accepted" && currentStockReview.requestId === selectedRejection.requestId) &&
+    (!selectedRejection.rejection.productId ||
+      (selectedRejection.intent.inventory_base[selectedRejection.rejection.productId] ?? "0") ===
+        (routeLoadTargets[selectedRejection.rejection.productId] ?? "0"))
+    ? selectedRejection.rejection : null;
   const routeRejectionMessage = rejection ? (() => {
     const reasonKeys: Record<string, string> = {
       DISPATCH_LOAD_INSUFFICIENT: "stockInsufficient",
@@ -2020,7 +2119,9 @@ function DispatchSession() {
       DISPATCH_LOAD_STOCKTAKE: "stocktake",
       DISPATCH_LOAD_INELIGIBLE_BATCH: "ineligibleBatch",
       DISPATCH_LOAD_VEHICLE_RESERVED: "vehicleReserved",
+      DISPATCH_VEHICLE_LOAD_CHANGED: "vehicleStockChanged",
       DISPATCH_ROUTE_LAUNCH_CANCELLED: "cancelled",
+      ...routeResourceRejectionCopy,
     };
     const reason = reasonKeys[rejection.code]
       ? t(`dispatchRouteLoad.${reasonKeys[rejection.code]}`)
@@ -2543,6 +2644,7 @@ function DispatchSession() {
                 names={presentationProductScope && vehicleCustodyReady ? routeLoadNames : {}}
                 custodyReady={vehicleCustodyReady} commandReady={commandsAdmitted && vehicleCustodyReady}
                 actionsHost={launchActionsHost} intentScope={`${selectedZoneId}:${selectedDriverId}`}
+                refreshedUnitIds={currentStockReview?.changedUnits}
                 rejection={routeRejectionMessage
                   ? { productId: rejection?.productId ?? null, message: routeRejectionMessage } : undefined}
                 onClear={() => setRouteLoadTargets({})}
@@ -2560,6 +2662,25 @@ function DispatchSession() {
                   setRouteLoadNames((previous) => ({ ...previous, [id]: name }));
                 }} />
 
+              {tabReady && currentStockReview && currentStockReview.phase !== "accepted" && (
+                <div className="flex flex-wrap items-center gap-2 px-3 text-xs text-slate-700" role="status">
+                  {t(currentStockReview.phase === "loading" ? "dispatchRouteLoad.refreshingVehicleStock"
+                    : currentStockReview.phase === "failed" ? "dispatchRouteLoad.vehicleStockRefreshFailed"
+                      : "dispatchRouteLoad.reviewRefreshedStock")}
+                  {currentStockReview.phase === "failed" && <button type="button"
+                    disabled={!commandsAdmitted} onClick={reloadStockForReview}
+                    className="rounded-md border border-slate-300 px-2 py-1 font-semibold">
+                    {t("common.retry")}
+                  </button>}
+                  {currentStockReview.phase === "review" && <button type="button"
+                    disabled={!commandsAdmitted || !vehicleCustodyReady}
+                    onClick={() => setStockReview({ ...currentStockReview, phase: "accepted" })}
+                    className="rounded-md border border-slate-300 px-2 py-1 font-semibold">
+                    {t("dispatchRouteLoad.confirmStockReview")}
+                  </button>}
+                </div>
+              )}
+
               {/* The single operation footer remains reachable during large
                   product window scrolling; it is NOT a third card. */}
               <div data-testid="dispatch-launch-floating-action" className="pointer-events-none sticky bottom-2 z-20 bg-transparent px-3 pb-2 pt-0">
@@ -2569,6 +2690,7 @@ function DispatchSession() {
                   <button
                     aria-describedby={checkingLaunch ? "dispatch-launch-checking" : undefined}
                     disabled={!commandsAdmitted || !launchResourcesReady || !launchShopsReady || !canLaunch || !commercialPreflight.canLaunch || routeLaunch.busy ||
+                      !vehicleCustodyReady || pendingStockReview ||
                       routeLaunch.hasUnresolved || Boolean(routeLaunchPendingOwner) ||
                       Object.values(routeLoadTargets).some(value => value === INVALID_ROUTE_LOAD_TARGET)}
                     onClick={() => { void handleDispatchRoute(); }}

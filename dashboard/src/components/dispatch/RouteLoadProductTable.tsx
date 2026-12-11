@@ -32,7 +32,7 @@ const asciiQuantityDigits = (value: string): string => value
 export function RouteLoadProductTable({
   vehicleId, warehouseId, scope, current, targets, units, names,
   onTargetChange, onClear, onRestoreClear, custodyReady = true, pending = false,
-  commandReady = true, actionsHost, intentScope = "", rejection,
+  commandReady = true, actionsHost, intentScope = "", rejection, refreshedUnitIds,
 }: {
   vehicleId: string; warehouseId: string; scope: string | null;
   current: Record<string, Quantity>; targets: Record<string, Quantity>;
@@ -46,6 +46,7 @@ export function RouteLoadProductTable({
   actionsHost?: HTMLElement | null;
   intentScope?: string;
   rejection?: { productId: string | null; message: string };
+  refreshedUnitIds?: readonly string[];
 }) {
   const { t, i18n } = useTranslation();
   const isArabic = i18n.language.startsWith("ar");
@@ -109,12 +110,13 @@ export function RouteLoadProductTable({
   useEffect(() => {
     for (const [id, draft] of Object.entries(inputDrafts)) {
       if (draft.scopeKey !== scopeKey || targets[id] === INVALID_ROUTE_LOAD_TARGET) continue;
-      const live = page.items.find(product => product.id === id)?.load || units[id];
+      const live = refreshedUnitIds?.includes(id) ? units[id]
+        : page.items.find(product => product.id === id)?.load || units[id];
       if (live && draft.unitKey !== routeLoadUomIdentity(live)) {
         onTargetChange(id, names[id] || id, live, INVALID_ROUTE_LOAD_TARGET);
       }
     }
-  }, [inputDrafts, scopeKey, targets, units, names, page.items, onTargetChange]);
+  }, [inputDrafts, scopeKey, targets, units, names, page.items, onTargetChange, refreshedUnitIds]);
   // A signed inventory refresh or another controller update must NOT let
   // an old Undo overwrite new real targets after the clear operation.
   useEffect(() => {
@@ -208,7 +210,9 @@ export function RouteLoadProductTable({
   };
 
   const renderRow = (product: DispatchDiscoveryProduct, rowNumber: number) => {
-    const unit = page.items.find(row => row.id === product.id)?.load || units[product.id] || product.load;
+    // The stale-stock review fetched these units after the discovery window.
+    const unit = refreshedUnitIds?.includes(product.id) ? units[product.id]
+      : page.items.find(row => row.id === product.id)?.load || units[product.id] || product.load;
     const physical = current[product.id] || "0";
     const target = targets[product.id] || "0";
     const identity = unit ? routeLoadUomIdentity(unit) : "";

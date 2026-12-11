@@ -350,9 +350,12 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
   });
 
   it.each([
-    ["ar", "التحقق من الإطلاق"],
-    ["en", "Retry original request"],
-  ] as const)("%s: physical launch loses 201, visible original UUID verifies after reentry with one POST", async (language, verifyLabel) => {
+    ["ar", "التحقق من الإطلاق", "lost"],
+    ["en", "Retry original request", "lost"],
+    ["en", "", "stale"],
+    ["en", "", "uom"],
+    ["en", "", "shortage"],
+  ] as const)("%s: dispatch launch %s (%s)", async (language, verifyLabel, scenario) => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
     vi.stubGlobal("WebSocket", class {
       static OPEN = 1; static CONNECTING = 0; static CLOSED = 3;
@@ -373,6 +376,10 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
     let original: ReturnType<typeof committed> | null = null;
     const posts: Recorded[] = [];
     let lookups = 0;
+    const stockChanges = scenario === "stale" || scenario === "uom";
+    const refreshedUnit = scenario === "uom" ? { ...unit, display_factor_to_base: "4" } : unit;
+    let custodyReads = 0;
+    let finishStockRefresh: ((rows: unknown) => void) | undefined;
     board.fetch.mockImplementation(async (path: string, opts?: RequestInit): Promise<unknown> => {
       // Signed read-only availability must be explicitly provided by this
       // authorized owner fixture: never bypass the fail-closed production read.
@@ -394,11 +401,17 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
         initialDebt: "0", maxDebtLimit: "0",
       }];
       if (path === "/dispatch/active_routes" || path === "/dispatch/shortages") return [];
-      if (path.startsWith("/dispatch/inventory/")) return language === "ar" ? [] : [
-        { ...custody[0], product_id: "45", product_name: "Existing product" },
-      ];
+      if (path.startsWith("/dispatch/inventory/")) {
+        custodyReads++;
+        if (stockChanges && posts.length) {
+          return new Promise(resolve => { finishStockRefresh = resolve; });
+        }
+        return language === "ar" ? [] : [
+          { ...custody[0], product_id: "45", product_name: "Existing product" },
+        ];
+      }
       if (path.startsWith("/dispatch/products?")) return page;
-      if (path.startsWith("/dispatch/route-load/uom?")) return { "44": unit, "45": unit };
+      if (path.startsWith("/dispatch/route-load/uom?")) return { "44": posts.length ? refreshedUnit : unit, "45": unit };
       if (path.startsWith("/warehouse/status")) return {
         status: "ACTIVE", stocktake_session_id: null,
         stocktake_reference: null, stocktake_status: null,
@@ -411,6 +424,10 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
       if (path === "/dispatch/route") {
         const payload = JSON.parse(String(opts?.body)) as Recorded;
         posts.push(payload);
+        if (scenario !== "lost") {
+          if (posts.length === 1) throw { status: 409 };
+          return committed(payload.request_id, 901);
+        }
         if (!original) {
           original = committed(payload.request_id, 901);
           throw new TypeError("A real HTTP 201 response disappears after DB commit");
@@ -421,6 +438,14 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
       if (path.startsWith("/dispatch/route/create-operations/")) {
         const requestId = path.split("/").at(-1)!;
         lookups++;
+        if (scenario !== "lost") {
+          return { request_id: requestId, state: "REJECTED", response: {
+            request_id: requestId, state: "REJECTED", status: 409,
+            source_location_id: 20, vehicle_id: 31,
+            error: { code: stockChanges ? "DISPATCH_VEHICLE_LOAD_CHANGED" : "DISPATCH_LOAD_INSUFFICIENT",
+              context: { product_variant_id: 44 } },
+          } };
+        }
         // AR uses verified GET. EN explicitly retries when two GETs remain
         // UNKNOWN, with the same canonical UUID and original body.
         if (lookups === 1 || (language === "en" && lookups === 2))
@@ -442,6 +467,41 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
     await waitFor(() => expect(launch).not.toBeDisabled());
     fireEvent.click(launch);
     await waitFor(() => expect(posts).toHaveLength(1));
+    if (scenario === "shortage") {
+      await screen.findByText(/There is not enough eligible stock/);
+      expect(custodyReads).toBe(1);
+      expect(screen.queryByTestId("d07-route-recovery")).not.toBeInTheDocument();
+      expect(target).toHaveValue("5");
+      return;
+    }
+    if (stockChanges) {
+      await screen.findByText("Refreshing vehicle stock…");
+      await waitFor(() => expect(finishStockRefresh).toBeDefined());
+      expect(launch).toBeDisabled();
+      expect(posts[0].expected_inventory_base).toEqual({ "44": "0", "45": "25" });
+      await act(async () => finishStockRefresh!([
+        { ...custody[0], ...refreshedUnit, current_base_quantity: "2" },
+        { ...custody[0], product_id: "45", product_name: "Existing product", current_base_quantity: "22" },
+      ]));
+      const review = await screen.findByRole("button", { name: "Load reviewed" });
+      expect(launch).toBeDisabled();
+      const reviewedTarget = screen.getByRole("textbox", { name: /Chips.*EACH/ });
+      expect(reviewedTarget).toHaveValue(scenario === "uom" ? "" : "5");
+      fireEvent.click(review);
+      if (scenario === "uom") {
+        expect(reviewedTarget).toHaveAttribute("aria-invalid", "true");
+        expect(launch).toBeDisabled();
+        fireEvent.change(reviewedTarget, { target: { value: "3" } });
+      }
+      await waitFor(() => expect(launch).toBeEnabled());
+      fireEvent.click(launch);
+      await waitFor(() => expect(posts).toHaveLength(2));
+      expect(posts[1].request_id).not.toBe(posts[0].request_id);
+      expect(posts[1].inventory_base).toEqual({ "44": scenario === "uom" ? "3" : "5", "45": "22" });
+      expect(posts[1].expected_inventory_base).toEqual({ "44": "2", "45": "22" });
+      expect(custodyReads).toBe(2);
+      return;
+    }
     await screen.findByTestId("d07-route-recovery");
     await waitFor(() => expect(screen.getByRole("button", { name: verifyLabel })).not.toBeDisabled());
     expect(launch).toBeDisabled();
