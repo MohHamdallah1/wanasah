@@ -305,6 +305,29 @@ describe("D07 live DispatchBoard launch at 390px (D05/D09/D10 kept)", () => {
       current_base_quantity: "0", reserved_base_quantity: "0", pending_base_quantity: "0" } }],
     next_cursor: null, has_more: false };
 
+  it("releases only a terminal rejection for the original UUID and scope", async () => {
+    let wrongScope = true;
+    let posted: Recorded;
+    const command = controller(async (path, options) => {
+      if (path === "/dispatch/route") {
+        posted = JSON.parse(String(options?.body));
+        throw { status: 409, code: "DISPATCH_LOAD_INSUFFICIENT" };
+      }
+      expect(path).toBe(`/dispatch/route/create-operations/${posted.request_id}`);
+      return { state: "REJECTED", request_id: posted.request_id, response: {
+        request_id: posted.request_id, state: "REJECTED", status: 409,
+        source_location_id: wrongScope ? 21 : actor.warehouseId, vehicle_id: actor.vehicleId,
+        error: { code: "DISPATCH_LOAD_INSUFFICIENT", context: { product_variant_id: 44 } },
+      } };
+    });
+    expect((await command.launch(draft())).kind).toBe("conflict");
+    expect((await record())?.payload).toEqual(draft());
+    wrongScope = false;
+    expect(await command.recover()).toMatchObject({ kind: "rejected", intent: draft() });
+    expect(await record()).toBeNull();
+    expect(readRouteLaunchPendingOwner(actor.actorScope)).toBeNull();
+  });
+
   it.each([
     ["ar", "تغيّر مخزون السيارة"],
     ["en", "Vehicle stock changed"],

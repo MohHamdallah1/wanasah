@@ -68,7 +68,7 @@ import {
 } from "@/features/dispatch/sessionScope";
 import {
   clearRouteLoadDraft, clearShortageDraft, restoreRouteLoadDraft,
-  restoreShortageDraft, saveRouteLoadDraft, saveShortageDraft,
+  restoreShortageDraft, saveRouteLoadDraft, routeLoadDraftMissingUnits, saveShortageDraft,
   type ShortageDraftRow,
 } from "@/features/dispatch/dispatchDrafts";
 import { RouteLoadProductTable } from "@/components/dispatch/RouteLoadProductTable";
@@ -86,7 +86,7 @@ import { zoneShopSelection } from "@/features/dispatch/zones/zoneShopSelection";
 import { verifiedZoneSave, verifiedSchedule, scheduleCommand, zoneSaveFailureKind, type ZoneSaveEvidence } from "@/features/dispatch/zones/zoneCommands";
 import { type Quantity } from "@/lib/quantity";
 import {
-  buildRouteLoadBaseTargets, INVALID_ROUTE_LOAD_TARGET, parseRouteLoadVehicleInventory,
+  buildRouteLoadBaseTargets, formatRouteLoadQuantity, INVALID_ROUTE_LOAD_TARGET, parseRouteLoadVehicleInventory,
   parseRouteLoadUomWindow, routeLoadUomIdentity, type RouteLoadUom,
 } from "@/features/dispatch/routeLoadUom";
 
@@ -1056,19 +1056,35 @@ function DispatchSession() {
     completedVehicleLoadRef.current = null;
 
     const admitted = captureUiRead();
+    const selectedRead = () => !controller.signal.aborted && admitted() &&
+      choicesRef.current.vehicle === requestedVehicleId &&
+      choicesRef.current.launchZone === requestedZoneId &&
+      choicesRef.current.driver === requestedDriverId;
     authenticatedFetch(`/dispatch/inventory/${requestedVehicleId}`, {
       signal: controller.signal,
     })
-      .then((data) => {
-        if (controller.signal.aborted || !admitted() ||
-            choicesRef.current.vehicle !== requestedVehicleId ||
-            choicesRef.current.launchZone !== requestedZoneId ||
-            choicesRef.current.driver !== requestedDriverId) return;
+      .then(async (data) => {
+        if (!selectedRead()) return;
         if (!Array.isArray(data)) {
           throw new Error("DISPATCH_UOM_METADATA_INVALID");
         }
         // Only canonical base-unit evidence feeds the explicit Load editor.
         const precise = parseRouteLoadVehicleInventory(data);
+        if (!isRouteModalOpen && actorScope && grants.launch) {
+          // Draft targets can include SKUs omitted from the positive stock read.
+          // A bounded signed UOM lookup runs only for such a stored draft.
+          const missing = routeLoadDraftMissingUnits(actorScope, selectedSourceWarehouseId,
+            requestedVehicleId, requestedZoneId, requestedDriverId, precise.current, precise.units);
+          for (let offset = 0; offset < missing.length; offset += 100) {
+            const query = new URLSearchParams({ vehicle_id: requestedVehicleId });
+            for (const id of missing.slice(offset, offset + 100)) query.append("product_ids", id);
+            const metadata = await authenticatedFetch(`/dispatch/route-load/uom?${query.toString()}`, {
+              signal: controller.signal, cache: "no-store",
+            });
+            if (!selectedRead()) return;
+            Object.assign(precise.units, parseRouteLoadUomWindow(metadata));
+          }
+        }
         setRouteLoadCurrent(precise.current);
         const saved = !isRouteModalOpen && actorScope && grants.launch
           ? restoreRouteLoadDraft(actorScope, selectedSourceWarehouseId, selectedVehicleId,
@@ -1085,7 +1101,7 @@ function DispatchSession() {
         setVehicleInventoryLoadedForSelection(vehicleLoadSelectionContext);
       })
       .catch((err: unknown) => {
-        if (controller.signal.aborted || !admitted()) return;
+        if (!selectedRead()) return;
         setVehicleInventoryLoadedForContext(null);
         setVehicleInventoryLoadedForSelection(null);
         completedVehicleLoadRef.current = null;
@@ -1364,9 +1380,10 @@ function DispatchSession() {
     }
   };
 
-  const verifyRouteLaunchOriginal = async (retry: boolean) => {
+  const verifyRouteLaunchOriginal = async (action: "verify" | "retry" | "cancel") => {
     const admitted = captureUiRead();
-    const outcome = retry ? await routeLaunch.retryOriginal() : await routeLaunch.recover();
+    const outcome = action === "cancel" ? await routeLaunch.cancelOriginal()
+      : action === "retry" ? await routeLaunch.retryOriginal() : await routeLaunch.recover();
     if (!admitted()) return;
     if (outcome.kind === "unknown" || outcome.kind === "blocked" ||
         outcome.kind === "busy" || outcome.kind === "conflict") {
@@ -1985,6 +2002,39 @@ function DispatchSession() {
       selectedSourceWarehouseId && (!commandsAdmitted || !launchAvailability.fresh ||
         !launchShopsReady || commercialPreflight.status === "loading" || routeLaunch.restoring)
     );
+  const launchResult = routeLaunch.result;
+  const rejection = tabReady && launchResult.kind === "rejected" &&
+    String(launchResult.intent.zone_id) === selectedZoneId &&
+    String(launchResult.intent.driver_id) === selectedDriverId &&
+    String(launchResult.intent.source_location_id) === selectedSourceWarehouseId &&
+    String(launchResult.intent.vehicle_id) === selectedVehicleId &&
+    (!launchResult.rejection.productId ||
+      (launchResult.intent.inventory_base[launchResult.rejection.productId] ?? "0") ===
+        (routeLoadTargets[launchResult.rejection.productId] ?? "0"))
+    ? launchResult.rejection : null;
+  const routeRejectionMessage = rejection ? (() => {
+    const reasonKeys: Record<string, string> = {
+      DISPATCH_LOAD_INSUFFICIENT: "stockInsufficient",
+      DISPATCH_LOAD_RESERVED: "stockReserved",
+      DISPATCH_LOAD_STOCKTAKE: "stocktake",
+      DISPATCH_LOAD_INELIGIBLE_BATCH: "ineligibleBatch",
+      DISPATCH_LOAD_VEHICLE_RESERVED: "vehicleReserved",
+      DISPATCH_ROUTE_LAUNCH_CANCELLED: "cancelled",
+    };
+    const reason = reasonKeys[rejection.code]
+      ? t(`dispatchRouteLoad.${reasonKeys[rejection.code]}`)
+      : apiErrorMessage({ status: 409, code: rejection.code }, t("dispatchRouteLoad.rejected"));
+    const amount = rejection.quantities;
+    const locale = i18n.resolvedLanguage || i18n.language;
+    return [
+      rejection.product, rejection.location && t("dispatchRouteLoad.location", { name: rejection.location }),
+      reason, amount && t("dispatchRouteLoad.quantityEvidence", {
+        required: formatRouteLoadQuantity(amount.required, amount.unit, locale),
+        available: formatRouteLoadQuantity(amount.available, amount.unit, locale),
+        missing: formatRouteLoadQuantity(amount.missing, amount.unit, locale),
+      }),
+    ].filter(Boolean).join(" · ");
+  })() : null;
   const custodyRecoveryAuthorized = Boolean(commandsAdmitted && grants.launch &&
     actorScope && (isCompanyOwner || discoveryAccess?.permissions.includes("vehicle.manage")) &&
     isDashboardSessionCurrent(session!));
@@ -2324,10 +2374,10 @@ function DispatchSession() {
               
               {/* D07: unresolved original UUID survives lost 201 and a full reload.
                   No new route can be started until authoritative readback settles it. */}
-              {tabReady && grants.launch && actorScope && (routeLaunchPendingOwner || routeLaunch.hasUnresolved) && (
+              {tabReady && grants.launch && actorScope && !routeLaunch.restoring && (routeLaunchPendingOwner || routeLaunch.hasUnresolved) && (
                 <div data-testid="d07-route-recovery" role="status" aria-live="polite"
-                  className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-slate-800">
-                  <p className="font-bold">
+                  className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-slate-800">
+                  <p className="font-medium">
                     {routeLaunchPendingOwner && (
                       String(routeLaunchPendingOwner.warehouseId) !== selectedSourceWarehouseId ||
                       String(routeLaunchPendingOwner.vehicleId) !== selectedVehicleId
@@ -2337,12 +2387,7 @@ function DispatchSession() {
                           : "An original route launch is pending for another warehouse or vehicle. Return to it to verify.")
                       : routeLaunch.message}
                   </p>
-                  {routeLaunchPendingOwner && (
-                    <p className="mt-1 font-mono text-xs text-slate-600" dir="ltr">
-                      {routeLaunchPendingOwner.requestId}
-                    </p>
-                  )}
-                  <div className="mt-3 flex flex-wrap gap-2">
+                  <div className="mt-1 flex flex-wrap gap-2">
                     {routeLaunchPendingOwner && (
                       String(routeLaunchPendingOwner.warehouseId) !== selectedSourceWarehouseId ||
                       String(routeLaunchPendingOwner.vehicleId) !== selectedVehicleId
@@ -2361,17 +2406,25 @@ function DispatchSession() {
                       <>
                         <button type="button" data-testid="d07-verify-original"
                           disabled={!canLaunch || routeLaunch.busy}
-                          onClick={() => { void verifyRouteLaunchOriginal(false); }}
+                          onClick={() => { void verifyRouteLaunchOriginal("verify"); }}
                           className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-bold disabled:opacity-50">
                           {i18n.language.startsWith("ar") ? "التحقق من الإطلاق" : "Verify original launch"}
                         </button>
-                        {routeLaunch.result.kind === "unknown" && (
+                        {(routeLaunch.result.kind === "unknown" || routeLaunch.result.kind === "conflict") && (
+                          <>
                           <button type="button" data-testid="d07-retry-original"
                             disabled={!canLaunch || routeLaunch.busy}
-                            onClick={() => { void verifyRouteLaunchOriginal(true); }}
+                            onClick={() => { void verifyRouteLaunchOriginal("retry"); }}
                             className="rounded-lg bg-[#1e87bb] px-3 py-2 font-bold text-white disabled:opacity-50">
                             {i18n.language.startsWith("ar") ? "إعادة محاولة الطلب الأصلي" : "Retry original request"}
                           </button>
+                          <button type="button"
+                            disabled={!canLaunch || routeLaunch.busy}
+                            onClick={() => { void verifyRouteLaunchOriginal("cancel"); }}
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-bold disabled:opacity-50">
+                            {t("dispatchRouteLoad.cancelOriginal")}
+                          </button>
+                          </>
                         )}
                       </>
                     )}
@@ -2489,6 +2542,8 @@ function DispatchSession() {
                 names={presentationProductScope && vehicleCustodyReady ? routeLoadNames : {}}
                 custodyReady={vehicleCustodyReady} commandReady={commandsAdmitted && vehicleCustodyReady}
                 actionsHost={launchActionsHost} intentScope={`${selectedZoneId}:${selectedDriverId}`}
+                rejection={routeRejectionMessage
+                  ? { productId: rejection?.productId ?? null, message: routeRejectionMessage } : undefined}
                 onClear={() => setRouteLoadTargets({})}
                 onRestoreClear={(previous) => {
                   if (commandsAdmitted && vehicleCustodyReady) setRouteLoadTargets(previous);

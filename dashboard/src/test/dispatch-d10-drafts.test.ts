@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   clearRouteLoadDraft, clearShortageDraft, restoreRouteLoadDraft, restoreShortageDraft,
-  routeDraftKey, saveRouteLoadDraft, saveShortageDraft, shortageDraftKey,
+  routeDraftKey, routeLoadDraftMissingUnits, saveRouteLoadDraft, saveShortageDraft, shortageDraftKey,
 } from "@/features/dispatch/dispatchDrafts";
 import type { Shop, Zone } from "@/types/dispatch";
 
@@ -54,6 +54,15 @@ describe("Dispatch D10 location and actor drafts", () => {
     clearRouteLoadDraft(actor, "21", "31", "7", "5");
     expect(localStorage.getItem(routeDraftKey(actor, "21", "31", "7", "5"))).toBeNull();
   });
+  it("requests signed UOM only for draft targets missing from the authorized vehicle read", () => {
+    const target = { ...targets, "16": "9" };
+    const signed = { ...units, "16": units["8"] };
+    saveRouteLoadDraft(actor, "21", "31", "7", "5", base, target, signed);
+    expect(routeLoadDraftMissingUnits(actor, "21", "31", "7", "5", base, units)).toEqual(["16"]);
+    expect(restoreRouteLoadDraft(actor, "21", "31", "7", "5", base, signed)).toEqual(target);
+    expect(restoreRouteLoadDraft(actor, "21", "31", "7", "5", { ...base, "16": "1" }, signed)).toBeNull();
+  });
+
   it("rejects a persisted UOM draft when the signed carton factor, SKU unit or step changes", () => {
     saveRouteLoadDraft(actor, "21", "31", "7", "5", base, targets, units);
     expect(restoreRouteLoadDraft(actor, "21", "31", "7", "5", base, units)).toEqual(targets);

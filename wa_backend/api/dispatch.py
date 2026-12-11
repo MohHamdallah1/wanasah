@@ -29,7 +29,9 @@ from domains.dispatch_shop_create import (
 from domains.dispatch_route_launch_receipt import (
     begin_route_launch,
     complete_route_launch,
+    complete_route_launch_rejection,
     read_route_launch_receipt,
+    route_launch_readback,
 )
 from domains.vehicles import (
     VehicleError,
@@ -117,6 +119,8 @@ from models import (
 from services import (
     check_inventory_lock,
     InventoryMutationError,
+    InventoryRuleError,
+    InventoryStocktakeLockError,
     get_company_local_date,
     allocate_fefo_inventory_batch,
     apply_inventory_movements_batch,
@@ -1416,6 +1420,7 @@ async def _dispatch_allocate_available_batches(
     quantity: int,
     as_of_date,
     require_sellable: bool,
+    explain_shortage: bool = False,
 ):
     if quantity <= 0:
         return []
@@ -1428,6 +1433,7 @@ async def _dispatch_allocate_available_batches(
             requests={product_variant_id: quantity},
             as_of_date=as_of_date,
             require_full=True,
+            explain_shortage=explain_shortage,
         )
         return [
             (int(batch_id), int(qty))
@@ -1531,6 +1537,44 @@ async def _dispatch_set_load_plan_target(
 # =========================================
 # 6. إطلاق خط سير جديد وحفظ الحمولة - Unified Inventory Engine
 # =========================================
+async def _route_launch_error_detail(db, company_id, payload, exc):
+    context = {}
+    if isinstance(exc, InventoryStocktakeLockError):
+        status, code = 409, "DISPATCH_LOAD_STOCKTAKE"
+        context = {"location_id": exc.location_id, "product_variant_id": exc.variant_id}
+    elif isinstance(exc, InventoryRuleError):
+        status, code, context = 409, exc.code, dict(exc.context)
+    elif isinstance(exc, (PricingError, UomAuthorityError)):
+        status = exc.status_code if isinstance(exc, PricingError) else 409
+        code, context = exc.code, dict(exc.context)
+    elif isinstance(exc, HTTPException):
+        status = exc.status_code
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        code = detail.get("code") or "DISPATCH_ROUTE_LAUNCH_REJECTED"
+        context = dict(detail.get("context") or {})
+    else:
+        status, code = 409, "DISPATCH_ROUTE_LAUNCH_REJECTED"
+
+    if isinstance(code, str) and code.startswith("DISPATCH_LOAD_"):
+        location_id = context.get("location_id", payload.source_location_id)
+        context["location_name"] = await db.scalar(select(InventoryLocation.name).where(
+            InventoryLocation.company_id == company_id, InventoryLocation.id == location_id,
+        ))
+        variant_id = context.get("product_variant_id")
+        if variant_id is not None:
+            context["product_name"] = await db.scalar(select(ProductVariant.name).where(
+                ProductVariant.company_id == company_id, ProductVariant.id == variant_id,
+            ))
+            if "missing_base" in context:
+                try:
+                    metadata = await route_load_uom_metadata(db, company_id=company_id, variant_ids=[variant_id])
+                    context["unit"] = metadata[variant_id]
+                except UomAuthorityError:
+                    # Keep the confirmed rejection even if labels cannot be resolved.
+                    pass
+    return status, inventory_business_error(code, "Route launch was rejected.", context=context)
+
+
 @router.post("/dispatch/route", status_code=201)
 async def dispatch_route(
     payload: DispatchRouteRequest,
@@ -1541,6 +1585,8 @@ async def dispatch_route(
     await require_vehicle(access, 'dispatch.execute', payload.vehicle_id)
 
     company_id = access.company_id
+    attempt = None
+    record = None
 
     try:
         if payload.request_id is not None:
@@ -1551,9 +1597,18 @@ async def dispatch_route(
             db, company_id=company_id, actor_id=legacy_actor.id, payload=payload,
         )
         if original is not None:
-            await require_route(access, 'dispatch.execute', original["route_id"])
+            evidence = await route_launch_readback(original, key=str(payload.request_id), access=access)
+            if evidence["state"] == "REJECTED":
+                raise HTTPException(status_code=original["status"], detail=original["error"])
+            if evidence["state"] != "COMMITTED":
+                raise RuntimeError("Invalid route launch receipt")
             await db.rollback()  # release canonical UUID advisory lock; no side effects
             return original
+
+        # The UUID lock and its pending row belong to the outer transaction.
+        # Roll back all launch effects before committing a rejection receipt.
+        if record is not None:
+            attempt = await db.begin_nested()
 
         company_local_date = await get_company_local_date(db, company_id)
 
@@ -1727,10 +1782,11 @@ async def dispatch_route(
             company_id=company_id,
             location_id=vehicle_location_id,
         )
-        if any(reserved > 0 for _, reserved in current_vehicle.values()):
-            raise HTTPException(
-                status_code=409,
-                detail="السيارة تحمل حجوزات مخزون معلقة؛ عالج المصافحات/الحجوزات قبل إطلاق خط سير جديد.",
+        reserved_variant = next((pid for pid, (_, qty) in current_vehicle.items() if qty > 0), None)
+        if reserved_variant is not None:
+            raise InventoryRuleError(
+                "DISPATCH_LOAD_VEHICLE_RESERVED", "The vehicle has outstanding reservations.",
+                context={"product_variant_id": reserved_variant, "location_id": vehicle_location_id},
             )
 
         if use_canonical_base:
@@ -1865,6 +1921,7 @@ async def dispatch_route(
                     quantity=delta_packs,
                     as_of_date=company_local_date,
                     require_sellable=True,
+                    explain_shortage=True,
                 )
                 src, dst = int(source_location.id), vehicle_location_id
                 ref_type = "DISPATCH_LOAD"
@@ -1885,6 +1942,7 @@ async def dispatch_route(
                     quantity=abs(delta_packs),
                     as_of_date=company_local_date,
                     require_sellable=False,
+                    explain_shortage=True,
                 )
                 src, dst = vehicle_location_id, int(source_location.id)
                 ref_type = "DISPATCH_UNLOAD"
@@ -1992,6 +2050,8 @@ async def dispatch_route(
         )
         # Route, Visits, physical movements, commercial context and UUID receipt
         # are committed as one transaction; there is no intermediate success.
+        if attempt is not None:
+            await attempt.commit()
         await db.commit()
         asyncio.create_task(
             dispatch_manager.broadcast(
@@ -2007,23 +2067,25 @@ async def dispatch_route(
             "DISPATCH_ROUTE_LAUNCH_" + exc.code, str(exc),
             context={"request_id": str(payload.request_id)},
         )) from exc
-    except HTTPException:
+    except (HTTPException, PricingError, UomAuthorityError, InventoryMutationError, InventoryStocktakeLockError) as exc:
+        status = exc.status_code if isinstance(exc, (HTTPException, PricingError)) else 409
+        if attempt is not None and attempt.is_active and status in {400, 404, 409, 422}:
+            await attempt.rollback()
+            status, detail = await _route_launch_error_detail(db, company_id, payload, exc)
+            complete_route_launch_rejection(record, payload=payload, access=access, status=status, detail=detail)
+            await db.commit()
+            raise HTTPException(status_code=status, detail=detail) from exc
+        if isinstance(exc, HTTPException):
+            await db.rollback()
+            raise
+        if isinstance(exc, PricingError):
+            detail = exc.as_detail()
+        elif isinstance(exc, UomAuthorityError):
+            detail = {"code": exc.code, "message": exc.message, "context": exc.context}
+        else:
+            status, detail = await _route_launch_error_detail(db, company_id, payload, exc)
         await db.rollback()
-        raise
-    except PricingError as exc:
-        await db.rollback()
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail=exc.as_detail(),
-        ) from exc
-    except UomAuthorityError as exc:
-        await db.rollback()
-        raise HTTPException(status_code=409, detail={
-            "code": exc.code, "message": exc.message, "context": exc.context,
-        }) from exc
-    except InventoryMutationError as exc:
-        await db.rollback()
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=status, detail=detail) from exc
     except IntegrityError as exc:
         await db.rollback()
         logger.error(f"Dispatch route integrity conflict: {str(exc)}", exc_info=True)
@@ -2043,12 +2105,42 @@ async def get_route_launch_operation(
     """Exact caller-only committed launch receipt; UNKNOWN is never success."""
     try:
         return await read_route_launch_receipt(
-            db, company_id=access.company_id,
-            actor_id=legacy_actor.id, request_id=request_id,
-            require_authorized_route=lambda route_id: require_route(
-                access, "dispatch.execute", route_id,
-            ),
+            db, access=access, actor_id=legacy_actor.id, request_id=request_id,
         )
+    finally:
+        await db.rollback()
+
+
+@router.post("/dispatch/route/create-operations/{request_id}/cancel", status_code=200)
+async def cancel_route_launch_operation(
+    request_id: UUID,
+    payload: DispatchRouteRequest,
+    db: AsyncSession = Depends(get_db),
+    access: BackofficeCapabilityAccess = Depends(_dispatch_execute_access),
+    legacy_actor: Driver = Depends(get_current_backoffice_legacy_driver),
+):
+    """Release an old uncertain intent only by fencing the exact UUID and body."""
+    if payload.request_id != request_id:
+        raise HTTPException(status_code=400, detail={"code": "DISPATCH_ROUTE_LAUNCH_REQUEST_MISMATCH"})
+    await require_location(access, "dispatch.execute", payload.source_location_id)
+    await require_vehicle(access, "dispatch.execute", payload.vehicle_id)
+    try:
+        record, original = await begin_route_launch(
+            db, company_id=access.company_id, actor_id=legacy_actor.id, payload=payload,
+        )
+        if original is not None:
+            return await route_launch_readback(original, key=str(request_id), access=access)
+        terminal = complete_route_launch_rejection(
+            record, payload=payload, access=access, status=409,
+            detail=inventory_business_error("DISPATCH_ROUTE_LAUNCH_CANCELLED", "Original launch cancelled."),
+        )
+        evidence = await route_launch_readback(terminal, key=str(request_id), access=access)
+        await db.commit()
+        return evidence
+    except OperationIdempotencyError as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "DISPATCH_ROUTE_LAUNCH_" + exc.code,
+        }) from exc
     finally:
         await db.rollback()
 

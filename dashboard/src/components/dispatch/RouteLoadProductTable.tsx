@@ -32,7 +32,7 @@ const asciiQuantityDigits = (value: string): string => value
 export function RouteLoadProductTable({
   vehicleId, warehouseId, scope, current, targets, units, names,
   onTargetChange, onClear, onRestoreClear, custodyReady = true, pending = false,
-  commandReady = true, actionsHost, intentScope = "",
+  commandReady = true, actionsHost, intentScope = "", rejection,
 }: {
   vehicleId: string; warehouseId: string; scope: string | null;
   current: Record<string, Quantity>; targets: Record<string, Quantity>;
@@ -45,6 +45,7 @@ export function RouteLoadProductTable({
   commandReady?: boolean;
   actionsHost?: HTMLElement | null;
   intentScope?: string;
+  rejection?: { productId: string | null; message: string };
 }) {
   const { t, i18n } = useTranslation();
   const isArabic = i18n.language.startsWith("ar");
@@ -224,6 +225,7 @@ export function RouteLoadProductTable({
     const hasDisplay = !!parts?.hasDisplayUnit || !!unit?.display_uom_name &&
       unit?.display_factor_to_base !== null && unit?.display_factor_to_base !== "1";
     const inputError = draft?.error ?? (!parts && unit && target !== "0" ? "DISPATCH_TARGET_INVALID" : null);
+    const rowRejection = rejection?.productId === product.id ? rejection.message : null;
     const errorLabel = inputError === "DISPATCH_DISPLAY_REMAINDER_TOO_LARGE"
       ? t("dispatchRouteLoad.remainderTooLarge", { unit: unit?.display_uom_name })
       : inputError === "DISPATCH_DISPLAY_COUNT_INVALID"
@@ -268,7 +270,8 @@ export function RouteLoadProductTable({
               autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
               disabled={!unit || !canEdit} value={outerValue}
               aria-label={`${t("dispatchRouteLoad.target")} — ${product.name} — ${unit?.display_uom_name}`}
-              aria-invalid={!!inputError} aria-describedby={inputError ? `route-error-${product.id}` : undefined}
+              aria-invalid={!!(inputError || rowRejection)}
+              aria-describedby={inputError || rowRejection ? `route-error-${product.id}` : undefined}
               onFocus={(event) => onQuantityFocus(event, "display")}
               title={unit?.display_uom_name}
               onChange={(event) => editPart("display", event.target.value)}
@@ -282,7 +285,8 @@ export function RouteLoadProductTable({
               autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
               disabled={!unit || !canEdit} value={remainderValue}
               aria-label={`${t("dispatchRouteLoad.target")} — ${product.name} — ${unit?.base_uom_name ?? t("dispatchRouteLoad.loading")}`}
-              aria-invalid={!!inputError} aria-describedby={inputError ? `route-error-${product.id}` : undefined}
+              aria-invalid={!!(inputError || rowRejection)}
+              aria-describedby={inputError || rowRejection ? `route-error-${product.id}` : undefined}
               onFocus={(event) => onQuantityFocus(event, "base")}
               title={unit ? `${t("dispatchRouteLoad.baseInput")}: ${unit.base_uom_name}` : t("dispatchRouteLoad.loading")}
               onChange={(event) => editPart("base", event.target.value)}
@@ -290,8 +294,8 @@ export function RouteLoadProductTable({
               dir="ltr" />
           </label>
         </div>
-        {inputError && <span id={`route-error-${product.id}`} role="alert" title={errorLabel}
-          className="block truncate text-[10px] font-semibold text-rose-700">{errorLabel}</span>}
+        {(inputError || rowRejection) && <span id={`route-error-${product.id}`} role="alert"
+          className="block break-words text-start text-xs font-medium text-rose-700">{inputError ? errorLabel : rowRejection}</span>}
       </td>
       <td title={unit && review ? formatRouteLoadQuantity(review.absoluteDelta, unit) : undefined} className="max-w-0 overflow-hidden text-ellipsis whitespace-nowrap px-2 py-1.5 text-center tabular-nums">{unit && review ? formatRouteLoadQuantity(review.absoluteDelta, unit) : t("dispatchRouteLoad.invalid")}</td>
       <td className="px-2 py-1.5 text-center text-xs leading-4 text-slate-600 whitespace-normal break-words">{t(!review ? "dispatchRouteLoad.blocked" : review.direction === "ADD" ? "dispatchRouteLoad.add"
@@ -360,6 +364,11 @@ export function RouteLoadProductTable({
           <th className="px-3 py-3 text-center">{t("dispatchRouteLoad.action")}</th>
         </tr></thead>
         {!firstRevealReady && contextSelected && !page.error && <tbody data-testid="dispatch-first-window-pending" aria-hidden="true"><tr><td colSpan={6} className="h-[72px] p-0"><div className="mx-3 h-8 rounded-lg bg-slate-50" /></td></tr></tbody>}
+        {rejection && (!rejection.productId ||
+          !pinnedIds.has(rejection.productId) && !visibleDiscoveryIds.has(rejection.productId)) &&
+          <tbody><tr><td colSpan={6} role="alert" className="px-3 py-2 text-xs text-rose-700">
+            {rejection.message}
+          </td></tr></tbody>}
         {page.error && <tbody><tr><td colSpan={6} className="p-3 text-sm">
           <div role="alert" className="flex items-center gap-3 text-amber-800">
             <span>{t("dispatchProductSearch.error")}</span>

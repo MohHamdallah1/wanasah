@@ -148,6 +148,42 @@ async def test_d07_real_lost_201_authoritative_lookup_and_same_uuid_replay(pg):
     dropped = LoseRoute201()
     async with _real_http() as client:
         owner = await _owner(client, pg, home)
+        variant = str(home.variant_id)
+        # Reject a real understocked withdrawal, then keep the original success
+        # journey to prove the operator can correct the load with a fresh key.
+        rejected_key = uuid4()
+        rejected_body = {**body, "request_id": str(rejected_key), "inventory_base": {variant: "95"}}
+        rejected = await client.post("/dispatch/route", headers=owner, json=rejected_body)
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["error"]["code"] == "DISPATCH_LOAD_INSUFFICIENT", rejected.text
+        ctx = rejected.json()["error"]["context"]
+        assert tuple(ctx[k] for k in ("required_base", "available_base", "missing_base")) == ("70", "55", "15")
+        assert ctx["product_name"] and ctx["location_name"] and ctx["unit"]["base_uom_name"]
+        assert await _state(pg, home, key, vehicle_location) == original_state
+        rejected_url = f"/dispatch/route/create-operations/{rejected_key}"
+        proof = await client.get(rejected_url, headers=owner)
+        assert proof.json()["state"] == "REJECTED", proof.text
+        outsider = await _owner(client, pg, pg.tenants[1])
+        assert (await client.get(rejected_url, headers=outsider)).json()["state"] == "UNKNOWN"
+        rejected_again = await client.post("/dispatch/route", headers=owner, json=rejected_body)
+        assert rejected_again.json()["error"]["context"] == ctx
+        assert await _state(pg, home, key, vehicle_location) == original_state
+
+        # An old request without a receipt is unknowable by GET. An explicit
+        # cancel races only the exact intent, under the same server lock.
+        old_key = uuid4()
+        old_body = {**rejected_body, "request_id": str(old_key)}
+        old_url = f"/dispatch/route/create-operations/{old_key}"
+        assert (await client.get(old_url, headers=owner)).json()["state"] == "UNKNOWN"
+        cancelled, late = await asyncio.gather(
+            client.post(old_url + "/cancel", headers=owner, json=old_body),
+            client.post("/dispatch/route", headers=owner, json=old_body),
+        )
+        assert cancelled.status_code == 200 and cancelled.json()["state"] == "REJECTED", cancelled.text
+        assert late.status_code == 409, late.text
+        assert (await client.get(old_url, headers=owner)).json() == cancelled.json()
+        assert await _state(pg, home, key, vehicle_location) == original_state
+
         async with httpx.AsyncClient(
             transport=dropped, base_url="http://d07-lost-201.test", timeout=30,
         ) as unreliable:

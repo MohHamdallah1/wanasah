@@ -543,6 +543,13 @@ class InventoryMutationError(Exception):
     pass
 
 
+class InventoryStocktakeLockError(ValueError):
+    def __init__(self, message: str, location_id: int, variant_id: int | None):
+        super().__init__(message)
+        self.location_id = location_id
+        self.variant_id = variant_id
+
+
 
 # PATCH: STAGE4D_BATCH_DISPOSITION_PORTION_STATUS
 
@@ -6015,6 +6022,57 @@ async def post_approved_stocktake_adjustments(
 
 # تخصيص FEFO على الدفعات غير المقفلة؛ يجب استهلاك النتيجة في نفس المعاملة دون commit بين التخصيص والتنفيذ.
 
+async def _fefo_shortage_detail(
+    db, *, company_id, location_id, variant_id, as_of_date, expiry_mode,
+    minimum_days, required, missing,
+):
+    """Explain a deficit using the same eligibility policy and guarded stock."""
+    eligible = and_(InventoryBalance.stock_status == "AVAILABLE",
+        batch_sellability_predicate(as_of_date, expiry_control_mode=expiry_mode,
+                                    minimum_remaining_shelf_life_days=minimum_days))
+    locked = select(InventoryLock.id).where(
+        InventoryLock.company_id == company_id,
+        InventoryLock.location_id == location_id,
+        InventoryLock.product_variant_id == variant_id,
+        InventoryLock.batch_id == InventoryBalance.batch_id,
+        InventoryLock.released_at.is_(None),
+    ).exists()
+    free = InventoryBalance.on_hand_quantity - InventoryBalance.reserved_quantity
+    available, reserved, stocktake, ineligible = (await db.execute(
+        select(
+            func.coalesce(func.sum(free).filter(eligible, ~locked), 0),
+            func.coalesce(func.sum(InventoryBalance.reserved_quantity).filter(eligible, ~locked), 0),
+            func.coalesce(func.sum(free).filter(eligible, locked), 0),
+            func.coalesce(func.sum(free).filter(~eligible), 0),
+        ).join(ProductBatch, and_(
+            ProductBatch.company_id == InventoryBalance.company_id,
+            ProductBatch.product_variant_id == InventoryBalance.product_variant_id,
+            ProductBatch.id == InventoryBalance.batch_id,
+        )).where(
+            InventoryBalance.company_id == company_id,
+            InventoryBalance.location_id == location_id,
+            InventoryBalance.product_variant_id == variant_id,
+            InventoryBalance.on_hand_quantity > 0,
+        )
+    )).one()
+    code = "DISPATCH_LOAD_INSUFFICIENT"
+    # Only name a sole, sufficient exclusion when the second read agrees with
+    # the locked allocator's available total. Mixed exclusions remain generic.
+    excluded = [(code, amount) for code, amount in (
+        ("DISPATCH_LOAD_RESERVED", reserved),
+        ("DISPATCH_LOAD_STOCKTAKE", stocktake),
+        ("DISPATCH_LOAD_INELIGIBLE_BATCH", ineligible),
+    ) if amount > 0]
+    if available == required - missing and len(excluded) == 1 and excluded[0][1] >= missing:
+        code = excluded[0][0]
+    return InventoryRuleError(code, "There is not enough eligible stock for this load.", context={
+        "product_variant_id": variant_id, "location_id": location_id,
+        "required_base": canonical_quantity(required),
+        "available_base": canonical_quantity(required - missing),
+        "missing_base": canonical_quantity(missing),
+    })
+
+
 async def allocate_fefo_inventory_batch(
     db_session: AsyncSession,
     *,
@@ -6023,6 +6081,7 @@ async def allocate_fefo_inventory_batch(
     requests: Dict[int, Decimal],
     as_of_date: date,
     require_full: bool = True,
+    explain_shortage: bool = False,
 ) -> Dict[int, List[Tuple[int, Decimal]]]:
     try:
         company_id = _strict_int(company_id, "company_id", minimum=1)
@@ -6177,6 +6236,10 @@ async def allocate_fefo_inventory_batch(
         product_variant_id is None
         for product_variant_id, _ in active_locks
     ):
+        if explain_shortage:
+            raise InventoryStocktakeLockError(
+                "Stocktake prevents loading.", location_id, None,
+            )
         raise InventoryMutationError(
             f"الموقع ({location_id}) تحت الجرد ومقفل بالكامل."
         )
@@ -6190,6 +6253,10 @@ async def allocate_fefo_inventory_batch(
         product_locked & set(requested_variant_ids)
     )
     if blocked_products:
+        if explain_shortage:
+            raise InventoryStocktakeLockError(
+                "Stocktake prevents loading.", location_id, blocked_products[0],
+            )
         raise InventoryMutationError(
             f"أصناف FEFO مقفلة بجرد نشط: {blocked_products[:10]}"
         )
@@ -6249,7 +6316,7 @@ async def allocate_fefo_inventory_batch(
         not in locked_batch_keys
     ]
 
-    if not candidate_pairs:
+    if not candidate_pairs and not explain_shortage:
         if require_full:
             first_variant = requested_variant_ids[0]
             raise InventoryMutationError(
@@ -6409,6 +6476,10 @@ async def allocate_fefo_inventory_batch(
         product_variant_id is None
         for product_variant_id, _ in refreshed_locks
     ):
+        if explain_shortage:
+            raise InventoryStocktakeLockError(
+                "Stocktake prevents loading.", location_id, None,
+            )
         raise InventoryMutationError(
             "بدأ جرد شامل أثناء تخصيص FEFO؛ أعد المحاولة."
         )
@@ -6419,6 +6490,10 @@ async def allocate_fefo_inventory_batch(
         if product_variant_id is not None and batch_id is None
     }
     if refreshed_product_locks & set(requested_variant_ids):
+        if explain_shortage:
+            raise InventoryStocktakeLockError(
+                "Stocktake prevents loading.", location_id, min(refreshed_product_locks & set(requested_variant_ids)),
+            )
         raise InventoryMutationError(
             "بدأ جرد صنف أثناء تخصيص FEFO؛ أعد المحاولة."
         )
@@ -6436,6 +6511,10 @@ async def allocate_fefo_inventory_batch(
         for balance in balance_rows
     }
     if refreshed_batch_locks & selected_pairs:
+        if explain_shortage:
+            raise InventoryStocktakeLockError(
+                "Stocktake prevents loading.", location_id, min(refreshed_batch_locks & selected_pairs)[0],
+            )
         raise InventoryMutationError(
             "بدأ جرد دفعة أثناء تخصيص FEFO؛ أعد المحاولة."
         )
@@ -6473,6 +6552,14 @@ async def allocate_fefo_inventory_batch(
     }
     if shortages and require_full:
         first_variant = sorted(shortages)[0]
+        if explain_shortage:
+            raise await _fefo_shortage_detail(
+                db_session, company_id=company_id, location_id=location_id,
+                variant_id=first_variant, as_of_date=as_of_date,
+                expiry_mode=quantity_rules[first_variant][2],
+                minimum_days=minimum_shelf_life_by_variant.get(first_variant, 0),
+                required=positive_requests[first_variant], missing=shortages[first_variant],
+            )
         raise InventoryMutationError(
             f"الرصيد FEFO المؤهل وغير المقفل لا يغطي الصنف ({first_variant}). "
             f"العجز: {shortages[first_variant]} حبة."
@@ -7252,8 +7339,12 @@ async def _check_inventory_locks_scoped(
     if conflict is None:
         return
     if conflict.product_variant_id is None:
-        raise ValueError(f"الموقع ({location_id}) تحت الجرد ومقفل بالكامل.")
-    raise ValueError("الصنف/الدفعة مقفل جراحياً بسبب جرد نشط.")
+        raise InventoryStocktakeLockError(
+            f"الموقع ({location_id}) تحت الجرد ومقفل بالكامل.", location_id, None,
+        )
+    raise InventoryStocktakeLockError(
+        "الصنف/الدفعة مقفل جراحياً بسبب جرد نشط.", location_id, int(conflict.product_variant_id),
+    )
 
 
 # فحص دفعي لنطاق زيارة/عملية واحدة بلا Query لكل صنف.

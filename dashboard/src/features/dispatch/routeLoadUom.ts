@@ -96,13 +96,13 @@ export function parseRouteLoadUomWindow(value: unknown): Record<string, RouteLoa
   }));
 }
 
-export function formatRouteLoadQuantity(value: Quantity, unit: RouteLoadUom): string {
+export function formatRouteLoadQuantity(value: Quantity, unit: RouteLoadUom, locale?: string): string {
   if (unit.display_uom_name && unit.display_factor_to_base) {
     return formatCommercialQuantity(
-      value, unit.display_uom_name, unit.base_uom_name, unit.display_factor_to_base,
+      value, unit.display_uom_name, unit.base_uom_name, unit.display_factor_to_base, locale,
     ).primary;
   }
-  return formatQuantity(value, unit.base_uom_name);
+  return formatQuantity(value, unit.base_uom_name, locale);
 }
 
 export function routeLoadReview(current: Quantity, target: Quantity, unit: RouteLoadUom) {
