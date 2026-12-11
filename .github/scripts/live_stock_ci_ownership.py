@@ -1353,7 +1353,33 @@ LAUNCH_UX_STABILITY_EXACT = frozenset({
     "dashboard/src/test/dispatch-m05-launch-availability.test.tsx",
 })
 
+ROUTE_LAUNCH_REJECTION_EXACT = frozenset({
+    ".github/scripts/live_stock_ci_ownership.py",
+    ".github/workflows/dispatch-p0-route-stock-safety.yml",
+    ".github/workflows/dispatch-route-launch-d07-acceptance.yml",
+    ".github/workflows/dispatch-shop-create-f06-acceptance.yml",
+    ".github/workflows/dispatch-shop-finance-p0-acceptance.yml",
+    ".github/workflows/live-stock-inflight-authority-acceptance.yml",
+    "dashboard/src/components/dispatch/RouteLoadProductTable.tsx",
+    "dashboard/src/features/dispatch/dispatchDrafts.ts",
+    "dashboard/src/features/dispatch/routeLaunch/contract.ts",
+    "dashboard/src/features/dispatch/routeLaunch/useRouteLaunchRecovery.ts",
+    "dashboard/src/features/dispatch/routeLoadUom.ts",
+    "dashboard/src/i18n/dispatchRouteLoad.ts",
+    "dashboard/src/lib/quantity.ts",
+    "dashboard/src/pages/DispatchBoard.tsx",
+    "dashboard/src/test/dispatch-d10-drafts.test.ts",
+    "dashboard/src/test/dispatch-route-launch-d07.test.tsx",
+    "wa_backend/api/dispatch.py",
+    "wa_backend/domains/dispatch_route_launch_receipt.py",
+    "wa_backend/domains/dispatch_route_load.py",
+    "wa_backend/services.py",
+    "wa_backend/tests/test_dispatch_route_launch_d07_postgres.py",
+})
+
 def classify(mode: str, changed: set[str], semantic: dict[str, bool]) -> tuple[str, list[str]]:
+    if changed == ROUTE_LAUNCH_REJECTION_EXACT:
+        return "route-launch-rejection-exact", []
     if changed == LAUNCH_UX_STABILITY_EXACT:
         return "launch-ux-stability-exact", []
     if changed == ROUTE_LAUNCH_1090_EXACT:

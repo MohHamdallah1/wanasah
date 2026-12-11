@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from domains.uom_authority import UomAuthorityError, VariantUomAuthority, load_variant_uom_authorities
 from models import InventoryBalance, ProductBatch, ProductVariant, UOM
 from quantity import canonical_quantity
-from services import InventoryMutationError, allocate_fefo_inventory_batch
+from services import InventoryMutationError, InventoryRuleError, allocate_fefo_inventory_batch
 
 
 def canonical_route_delta(*, current: Decimal, target: Decimal, authority: VariantUomAuthority) -> Decimal:
@@ -50,6 +50,7 @@ async def route_vehicle_base_totals(db: AsyncSession, *, company_id: int, locati
 async def allocate_route_base_batches(
     db: AsyncSession, *, company_id: int, location_id: int,
     product_variant_id: int, quantity: Decimal, as_of_date, require_sellable: bool,
+    explain_shortage: bool = False,
 ):
     if quantity <= 0:
         return []
@@ -57,7 +58,7 @@ async def allocate_route_base_batches(
         allocations = await allocate_fefo_inventory_batch(
             db, company_id=company_id, location_id=location_id,
             requests={product_variant_id: quantity},
-            as_of_date=as_of_date, require_full=True,
+            as_of_date=as_of_date, require_full=True, explain_shortage=explain_shortage,
         )
         return [(int(batch_id), Decimal(qty))
                 for batch_id, qty in allocations.get(product_variant_id, [])]
@@ -90,7 +91,14 @@ async def allocate_route_base_batches(
         if remaining == 0:
             break
     if remaining:
-        raise InventoryMutationError(f"Insufficient vehicle stock for product {product_variant_id}.")
+        if not explain_shortage:
+            raise InventoryMutationError(f"Insufficient vehicle stock for product {product_variant_id}.")
+        raise InventoryRuleError("DISPATCH_LOAD_INSUFFICIENT", "There is not enough free vehicle stock.", context={
+            "product_variant_id": product_variant_id, "location_id": location_id,
+            "required_base": canonical_quantity(quantity),
+            "available_base": canonical_quantity(quantity - remaining),
+            "missing_base": canonical_quantity(remaining),
+        })
     return result
 
 

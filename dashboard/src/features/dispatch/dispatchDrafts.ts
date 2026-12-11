@@ -39,8 +39,8 @@ export function saveRouteLoadDraft(scope: string | null, warehouse: string, vehi
     scope, warehouse, vehicle, zone, driver, version: 2, base, targets, unit_signatures,
   } satisfies RouteDraft);
 }
-export function restoreRouteLoadDraft(scope: string | null, warehouse: string, vehicle: string, zone: string, driver: string,
-  current: Record<string, Quantity>, authorizedUnits: Record<string, RouteLoadUom>): Record<string, Quantity> | null {
+function matchingRouteLoadDraft(scope: string | null, warehouse: string, vehicle: string, zone: string, driver: string,
+  current: Record<string, Quantity>): RouteDraft | null {
   if (!safeScope(scope) || ![warehouse, vehicle, zone, driver].every(validId)) return null;
   const value = read(routeDraftKey(scope!, warehouse, vehicle, zone, driver));
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -52,16 +52,26 @@ export function restoreRouteLoadDraft(scope: string | null, warehouse: string, v
   const source = Object.entries(draft.base), targets = Object.entries(draft.targets);
   if (targets.length > 160 || source.length > 160 || !source.every(([k,v]) => validId(k) && positiveQty(v)) ||
       !targets.every(([k,v]) => validId(k) && positiveQty(v))) return null;
-  // Reuse only when the vehicle's CURRENT physical balance is unchanged; a matching ID is insufficient.
-  const allowed = new Set(Object.keys(authorizedUnits));
-  if (source.some(([id, qty]) => !allowed.has(id) || current[id] !== qty)) return null;
-  if (targets.some(([id]) => !allowed.has(id))) return null;
-  const ids = [...new Set([...source.map(([id]) => id), ...targets.map(([id]) => id)])];
-  if (Object.keys(draft.unit_signatures).length !== ids.length ||
-      ids.some(id => typeof draft.unit_signatures![id] !== "string" ||
-        draft.unit_signatures![id] !== routeLoadUomIdentity(authorizedUnits[id]))) {
-    return null;
-  }
+  // The complete positive-only vehicle read proves zero for absent SKUs.
+  if (source.some(([id, qty]) => (current[id] ?? "0") !== qty) ||
+      targets.some(([id]) => (current[id] ?? "0") !== (draft.base![id] ?? "0"))) return null;
+  const ids = new Set([...source.map(([id]) => id), ...targets.map(([id]) => id)]);
+  if (Object.keys(draft.unit_signatures).length !== ids.size ||
+      [...ids].some(id => typeof draft.unit_signatures![id] !== "string")) return null;
+  return draft as RouteDraft;
+}
+
+export function routeLoadDraftMissingUnits(scope: string | null, warehouse: string, vehicle: string, zone: string, driver: string,
+  current: Record<string, Quantity>, authorizedUnits: Record<string, RouteLoadUom>): string[] {
+  const draft = matchingRouteLoadDraft(scope, warehouse, vehicle, zone, driver, current);
+  return draft ? Object.keys(draft.unit_signatures).filter(id => !authorizedUnits[id]) : [];
+}
+
+export function restoreRouteLoadDraft(scope: string | null, warehouse: string, vehicle: string, zone: string, driver: string,
+  current: Record<string, Quantity>, authorizedUnits: Record<string, RouteLoadUom>): Record<string, Quantity> | null {
+  const draft = matchingRouteLoadDraft(scope, warehouse, vehicle, zone, driver, current);
+  if (!draft || Object.entries(draft.unit_signatures).some(([id, signature]) =>
+    !authorizedUnits[id] || signature !== routeLoadUomIdentity(authorizedUnits[id]))) return null;
   return { ...current, ...draft.targets };
 }
 export function clearRouteLoadDraft(scope: string | null, warehouse: string, vehicle: string, zone: string, driver: string): void {

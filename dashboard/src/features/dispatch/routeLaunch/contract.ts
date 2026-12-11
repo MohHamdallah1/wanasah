@@ -1,5 +1,6 @@
 import type { Quantity } from "@/lib/quantity";
 import { parseQuantity } from "@/lib/quantity";
+import { parseRouteLoadUom, type RouteLoadUom } from "../routeLoadUom";
 
 /** The canonical D07 server accepts this business intent plus one stable UUID.
  * No display labels, money values, auth tokens or mutable UI state are persisted.
@@ -32,7 +33,51 @@ export type RouteLaunchReceipt = {
   };
   message: string;
 };
+export type RouteLaunchRejection = {
+  code: string;
+  productId: string | null;
+  product: string | null;
+  location: string | null;
+  quantities: { required: Quantity; available: Quantity; missing: Quantity; unit: RouteLoadUom } | null;
+};
+
+export function routeLaunchRejection(raw: unknown, requestId: string, actor: RouteLaunchActor): RouteLaunchRejection | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const envelope = raw as Record<string, unknown>;
+  if (envelope.state !== "REJECTED" || envelope.request_id !== requestId ||
+      !envelope.response || typeof envelope.response !== "object") return null;
+  const receipt = envelope.response as Record<string, unknown>;
+  if (receipt.state !== "REJECTED" || receipt.request_id !== requestId ||
+      receipt.source_location_id !== actor.warehouseId || receipt.vehicle_id !== actor.vehicleId ||
+      ![400, 404, 409, 422].includes(Number(receipt.status)) ||
+      !receipt.error || typeof receipt.error !== "object") return null;
+  const error = receipt.error as Record<string, unknown>;
+  if (typeof error.code !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(error.code)) return null;
+  const context = error.context && typeof error.context === "object"
+    ? error.context as Record<string, unknown> : {};
+  const label = (value: unknown) => typeof value === "string" && value.trim() ? value : null;
+  let quantities: RouteLaunchRejection["quantities"] = null;
+  if (context.unit) {
+    try {
+      quantities = {
+        required: parseQuantity(context.required_base),
+        available: parseQuantity(context.available_base, undefined, { allowZero: true }),
+        missing: parseQuantity(context.missing_base),
+        unit: parseRouteLoadUom(context.unit),
+      };
+    } catch { /* An incomplete quantity is omitted, not replaced by a guessed value. */ }
+  }
+  return {
+    code: error.code,
+    productId: pos(context.product_variant_id) ? String(context.product_variant_id) : null,
+    product: label(context.product_name),
+    location: label(context.location_name),
+    quantities,
+  };
+}
+
 export type RouteLaunchOutcome =
+  | { kind: "rejected"; requestId: string; rejection: RouteLaunchRejection; intent: RouteLaunchIntent }
   | { kind: "idle" | "unknown" | "blocked" | "conflict" | "busy" | "stale"; requestId?: string; error?: unknown }
   | { kind: "committed"; requestId: string; receipt: RouteLaunchReceipt; intent: RouteLaunchIntent };
 
@@ -40,6 +85,7 @@ export type RouteLaunchLanguage = "ar" | "en";
 export const routeLaunchText = (language: string, state: RouteLaunchOutcome["kind"]): string => {
   const ar: Record<RouteLaunchOutcome["kind"], string> = {
     idle: "لا توجد عملية إطلاق معلقة.",
+    rejected: "راجع الحمولة والاختيارات ثم حاول إطلاق الخط من جديد.",
     unknown: "لم يتأكد إطلاق المسار بعد. احتفظنا بالطلب الأصلي؛ يمكنك التحقق أو إعادة محاولته دون تكرار.",
     blocked: "انتهت الصلاحية أو تعذر التحقق من الحساب. لا يمكن متابعة العملية.",
     conflict: "توجد عملية إطلاق أصلية معلقة أو تغيّر الطلب. لا يمكن إنشاء طلب آخر قبل تسويتها.",
@@ -49,6 +95,7 @@ export const routeLaunchText = (language: string, state: RouteLaunchOutcome["kin
   };
   const en: typeof ar = {
     idle: "There is no pending route launch.",
+    rejected: "Review the load and selections, then try launching again.",
     unknown: "Route launch is unconfirmed. Your original request is preserved; check or retry it without duplication.",
     blocked: "Your access has changed or cannot be verified. The operation is blocked.",
     conflict: "An original launch is pending or the request changed. Resolve it before starting another.",

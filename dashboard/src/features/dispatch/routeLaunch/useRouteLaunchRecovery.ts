@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { apiErrorMessage, apiErrorStatus } from "@/lib/apiErrors";
+import { apiErrorCode, apiErrorMessage, apiErrorStatus } from "@/lib/apiErrors";
 import { isDashboardSessionCurrent, type DashboardSession } from "@/lib/authStorage";
 import {
   completeDurableOperation, getOrCreateDurableCommand, hashPayload,
@@ -9,14 +9,16 @@ import {
   isOriginalRouteUuid, isRouteLaunchIntent, originalRouteReceipt,
   routeLaunchActorMatchesSession,
   readRouteLaunchPendingOwner, routeLaunchIntent, routeLaunchPendingKey,
-  routeLaunchReadback, routeLaunchScopeKey, routeLaunchText,
+  routeLaunchReadback, routeLaunchRejection, routeLaunchScopeKey, routeLaunchText,
   type RouteLaunchActor, type RouteLaunchIntent, type RouteLaunchOutcome,
 } from "./contract";
 
 export function routeLaunchOutcomeMessage(language: string, outcome: RouteLaunchOutcome) {
   const fallback = routeLaunchText(language, outcome.kind);
-  return (outcome.kind === "conflict" || outcome.kind === "unknown") && outcome.error
-    ? apiErrorMessage(outcome.error, fallback) : fallback;
+  const code = "error" in outcome ? apiErrorCode(outcome.error) : undefined;
+  // A transport conflict still needs readback. Only client-owned text may be
+  // shown while the operation remains unresolved.
+  return code ? apiErrorMessage({ status: 409, code }, fallback) : fallback;
 }
 
 type AuthFetch = (path: string, opts?: RequestInit) => Promise<unknown>;
@@ -24,6 +26,7 @@ type Stored = DurableCommand<RouteLaunchIntent>;
 type Inputs = {
   actor: RouteLaunchActor;
   authorized: () => boolean;
+  canPost?: () => boolean;
   current: () => boolean;
   fetch: AuthFetch;
 };
@@ -36,7 +39,7 @@ const sameId = (a: RouteLaunchIntent, b: RouteLaunchIntent) =>
  * A persisted UUID + business payload survives lost 201, navigation, reload and
  * same-actor login. Authorization is ALWAYS rechecked by genuine Backend GET.
  */
-export function createRouteLaunchRecovery({ actor, authorized, current, fetch }: Inputs) {
+export function createRouteLaunchRecovery({ actor, authorized, canPost = authorized, current, fetch }: Inputs) {
   const scope = routeLaunchScopeKey(actor);
   const pendingKey = routeLaunchPendingKey(actor.actorScope);
   // An uncertain original in Warehouse A blocks a new UUID in Warehouse B.
@@ -88,27 +91,36 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
     return command;
   };
 
-  const readback = async (command: Stored, token: number): Promise<RouteLaunchOutcome> => {
+  const readback = async (command: Stored, token: number, cancel = false): Promise<RouteLaunchOutcome> => {
     try {
-      const raw = await call(
-        `/dispatch/route/create-operations/${command.requestId}`,
-        { method: "GET", cache: "no-store" }, token,
-      );
-      if (!live(token)) return { kind: "stale" };
+      const path = `/dispatch/route/create-operations/${command.requestId}`;
+      const options: RequestInit = cancel
+        ? { method: "POST", body: JSON.stringify({ ...command.payload, request_id: command.requestId }) }
+        : { method: "GET", cache: "no-store" };
+      const raw = await call(cancel ? `${path}/cancel` : path, options, token);
+      if (!isAllowed(token)) return cancelled(token);
       const receipt = routeLaunchReadback(raw, command.requestId);
       if (receipt) {
         verifiedId = command.requestId;
         return { kind: "committed", requestId: command.requestId, receipt, intent: command.payload };
       }
-      return unknown(command.requestId); // UNKNOWN, invalid JSON or wrong operation are NOT success.
+      const rejection = routeLaunchRejection(raw, command.requestId, actor);
+      if (rejection && ensureOwner(command)) {
+        // The actor's lock is still held. Remove only the server-fenced command.
+        completeDurableOperation(scope, command.requestId);
+        localStorage.removeItem(pendingKey);
+        return { kind: "rejected", requestId: command.requestId, rejection, intent: command.payload };
+      }
+      return unknown(command.requestId);
     } catch (error) {
       if (!live(token)) return { kind: "stale" };
       if (denied(error)) { revoked = true; return { kind: "blocked" }; }
-      return unknown(command.requestId);
+      return cancel ? readback(command, token) : unknown(command.requestId);
     }
   };
 
   const postOriginal = async (command: Stored, token: number): Promise<RouteLaunchOutcome> => {
+    if (!canPost()) return unknown(command.requestId);
     try {
       const body = JSON.stringify({ ...command.payload, request_id: command.requestId });
       const raw = await call("/dispatch/route", { method: "POST", body }, token);
@@ -118,15 +130,17 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
         verifiedId = command.requestId;
         return { kind: "committed", requestId: command.requestId, receipt, intent: command.payload };
       }
-      return unknown(command.requestId);
+      return readback(command, token);
     } catch (error) {
       if (!live(token)) return { kind: "stale" };
       if (denied(error)) { revoked = true; return { kind: "blocked" }; }
-      if (apiErrorStatus(error) === 409) return { kind: "conflict", requestId: command.requestId, error };
       // This POST may already have COMMITTED. GET the ORIGINAL UUID only;
       // never fetch active_routes as counterfeit proof or create a new UUID.
       const recovered = await readback(command, token);
       const status = apiErrorStatus(error);
+      if (recovered.kind === "unknown" && status === 409) {
+        return { kind: "conflict", requestId: command.requestId, error };
+      }
       if (recovered.kind === "unknown" && status && status >= 400 && status < 500 && status !== 408) {
         return { ...recovered, error };
       }
@@ -135,7 +149,7 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
   };
 
   const perform = async (
-    kind: "launch" | "recover" | "retry", supplied?: RouteLaunchIntent,
+    kind: "launch" | "recover" | "retry" | "cancel", supplied?: RouteLaunchIntent,
   ): Promise<RouteLaunchOutcome> => {
     const token = epoch;
     const failed = checkAccess(token);
@@ -162,7 +176,7 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
           }
           if (checkAccess(token)) return cancelled(token);
           if (kind === "launch") {
-            if (!supplied) return { kind: "blocked" };
+            if (!supplied || !canPost()) return { kind: "blocked" };
             let normalized: RouteLaunchIntent;
             try {
               normalized = routeLaunchIntent(supplied);
@@ -192,6 +206,7 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
             return postOriginal(existing, token);
           }
           if (!existing) return { kind: "idle" };
+          if (kind === "cancel") return readback(existing, token, true);
           const result = await readback(existing, token);
           if (result.kind !== "unknown" || kind === "recover") return result;
           if (checkAccess(token)) return cancelled(token);
@@ -210,6 +225,7 @@ export function createRouteLaunchRecovery({ actor, authorized, current, fetch }:
   return {
     launch: (intent: RouteLaunchIntent) => perform("launch", intent),
     recover: () => perform("recover"),
+    cancelOriginal: () => perform("cancel"),
     retryOriginal: () => perform("retry"),
     readPending: () => isAllowed(epoch) ? requireOriginal() : Promise.resolve(null),
     acknowledge: (requestId: string): boolean => {
@@ -238,6 +254,7 @@ export type UseRouteLaunchRecoveryOptions = {
   actor: RouteLaunchActor | null;
   session: DashboardSession;
   authorized: boolean;
+  canPost?: boolean;
   language: string;
   fetch: AuthFetch;
   onCommitted?: (receipt: Extract<RouteLaunchOutcome, { kind: "committed" }>["receipt"]) => void;
@@ -248,13 +265,13 @@ export type UseRouteLaunchRecoveryOptions = {
  * responses from old principals/permissions are never admitted.
  */
 export function useRouteLaunchRecovery({
-  actor, session, authorized, language, fetch, onCommitted,
+  actor, session, authorized, canPost = authorized, language, fetch, onCommitted,
 }: UseRouteLaunchRecoveryOptions) {
   const [result, setResult] = useState<RouteLaunchOutcome>({ kind: "idle" });
   const [busy, setBusy] = useState(false);
   const [restoring, setRestoring] = useState(true);
-  const latest = useRef({ authorized, onCommitted, fetch });
-  latest.current = { authorized, onCommitted, fetch };
+  const latest = useRef({ authorized, canPost, onCommitted, fetch });
+  latest.current = { authorized, canPost, onCommitted, fetch };
   const key = actor && routeLaunchActorMatchesSession(actor, session.identity)
     ? (() => { try { return routeLaunchScopeKey(actor); } catch { return null; } })() : null;
   const controller = useMemo(() => {
@@ -263,6 +280,7 @@ export function useRouteLaunchRecovery({
       actor,
       current: () => isDashboardSessionCurrent(session),
       authorized: () => latest.current.authorized,
+      canPost: () => latest.current.canPost,
       fetch: (path, options) => latest.current.fetch(path, options),
     });
     // Deliberately reset only on verified actor/scope/login generation.
@@ -286,13 +304,14 @@ export function useRouteLaunchRecovery({
     return () => { active = false; controller.dispose(); };
   }, [controller, authorized, session, key]);
 
-  const run = useCallback(async (operation: "launch" | "recover" | "retry", intent?: RouteLaunchIntent) => {
+  const run = useCallback(async (operation: "launch" | "recover" | "retry" | "cancel", intent?: RouteLaunchIntent) => {
     if (!controller || !latest.current.authorized) return { kind: "blocked" } as RouteLaunchOutcome;
     if (busy || restoring) return { kind: "busy" } as RouteLaunchOutcome;
     setBusy(true);
     try {
       const answer = operation === "launch" && intent ? await controller.launch(intent)
-        : operation === "retry" ? await controller.retryOriginal() : await controller.recover();
+        : operation === "retry" ? await controller.retryOriginal()
+          : operation === "cancel" ? await controller.cancelOriginal() : await controller.recover();
       if (answer.kind !== "stale" && isDashboardSessionCurrent(session) && latest.current.authorized) {
         setResult(answer);
         if (answer.kind === "committed") latest.current.onCommitted?.(answer.receipt);
@@ -306,6 +325,7 @@ export function useRouteLaunchRecovery({
   return {
     launch: (intent: RouteLaunchIntent) => run("launch", intent),
     recover: () => run("recover"),
+    cancelOriginal: () => run("cancel"),
     retryOriginal: () => run("retry"),
     acknowledge: (id: string) => {
       if (result.kind !== "committed" || result.requestId !== id) return false;

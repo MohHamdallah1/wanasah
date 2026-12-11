@@ -120,14 +120,27 @@ export const absoluteQuantity = (value: Quantity): Quantity => {
 
 export const isZeroQuantity = (value: Quantity): boolean => scaled(value) === 0n;
 
-export const formatQuantity = (value: Quantity, uomName: string): string =>
-  `${canonicalFromScaled(scaled(value))} ${uomName}`;
+function formatExactQuantity(value: Quantity, locale?: string): string {
+  if (!locale) return value;
+  const [integer, fraction] = value.split(".");
+  const formatter = new Intl.NumberFormat(locale);
+  // Keep the decimal string exact even beyond Number's precision.
+  const whole = formatter.format(integer === "-0" ? -0 : BigInt(integer));
+  if (!fraction) return whole;
+  const separator = formatter.formatToParts(1.1).find(part => part.type === "decimal")?.value ?? ".";
+  const digits = [...fraction].map(digit => formatter.format(BigInt(digit))).join("");
+  return whole + separator + digits;
+}
+
+export const formatQuantity = (value: Quantity, uomName: string, locale?: string): string =>
+  `${formatExactQuantity(canonicalFromScaled(scaled(value)), locale)} ${uomName}`;
 
 export function formatCommercialQuantity(
   value: Quantity,
   displayUomName: string,
   baseUomName: string,
   factorToBase: Quantity,
+  locale?: string,
 ): { primary: string; secondary: string | null } {
   const valueScaled = scaled(value);
   const factorScaled = scaled(factorToBase);
@@ -136,22 +149,22 @@ export function formatCommercialQuantity(
     factorScaled <= 1_000_000n ||
     factorScaled % 1_000_000n !== 0n
   ) {
-    return { primary: formatQuantity(value, baseUomName), secondary: null };
+    return { primary: formatQuantity(value, baseUomName, locale), secondary: null };
   }
 
   if (valueScaled < factorScaled) {
-    return { primary: formatQuantity(value, baseUomName), secondary: null };
+    return { primary: formatQuantity(value, baseUomName, locale), secondary: null };
   }
 
   const whole = valueScaled / factorScaled;
   const remainder = valueScaled % factorScaled;
   const primary =
     remainder === 0n
-      ? `${whole.toString()} ${displayUomName}`
-      : `${whole.toString()} ${displayUomName} + ${canonicalFromScaled(remainder)} ${baseUomName}`;
+      ? `${formatExactQuantity(whole.toString(), locale)} ${displayUomName}`
+      : `${formatExactQuantity(whole.toString(), locale)} ${displayUomName} + ${formatQuantity(canonicalFromScaled(remainder), baseUomName, locale)}`;
 
   return {
     primary,
-    secondary: `${canonicalFromScaled(valueScaled)} ${baseUomName}`,
+    secondary: formatQuantity(value, baseUomName, locale),
   };
 }
