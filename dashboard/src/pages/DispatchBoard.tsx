@@ -613,8 +613,10 @@ function DispatchSession() {
     setStockReview(previous => previous?.scope === vehicleLoadScope ? previous : null);
   }, [vehicleLoadScope]);
 
+  const { refresh: refreshLaunchPreflight } = commercialPreflight;
+  const { retry: retrySourceWarehouseAudit } = sourceWarehouseAudit;
   useEffect(() => {
-    if (!selectedRejection || processedLaunchRejection.current === selectedRejection.requestId) return;
+    if (!onDispatchRoute || !selectedRejection || processedLaunchRejection.current === selectedRejection.requestId) return;
     const { requestId, rejection: { code }, intent } = selectedRejection;
     if (code === "DISPATCH_VEHICLE_LOAD_CHANGED") {
       if (!vehicleCustodyReady) return;
@@ -635,15 +637,15 @@ function DispatchSession() {
     ].includes(code)) {
       setCustodyAvailabilityRevision(revision => revision + 1);
     } else if (code === "DISPATCH_LOAD_STOCKTAKE") {
-      sourceWarehouseAudit.retry();
-      commercialPreflight.refresh();
+      retrySourceWarehouseAudit();
+      refreshLaunchPreflight();
     } else if (code === "DISPATCH_LOAD_VEHICLE_RESERVED" ||
         /^(PRICE_|PRICING_|TAX_|OFFER_|ROUNDING_|COMMERCIAL_)/.test(code)) {
-      commercialPreflight.refresh();
+      refreshLaunchPreflight();
     }
     processedLaunchRejection.current = requestId;
-  }, [selectedRejection, vehicleCustodyReady, vehicleLoadScope, routeLoadCurrent, routeLoadTargets,
-    routeLoadUnits, routeLoadNames, reloadStockForReview, commercialPreflight.refresh, sourceWarehouseAudit.retry]);
+  }, [onDispatchRoute, selectedRejection, vehicleCustodyReady, vehicleLoadScope, routeLoadCurrent, routeLoadTargets,
+    routeLoadUnits, routeLoadNames, reloadStockForReview, refreshLaunchPreflight, retrySourceWarehouseAudit]);
 
   // A verified original UUID receipt is business truth, even when its first
   // HTTP 201 disappeared. Clear ONLY the original D10 route-load draft.
